@@ -599,6 +599,21 @@ describe('billingWebhookDispatcher', () => {
     expect(result.receiptResult).toBe('processed');
   });
 
+  it('passes reconciled subscription proof when marking a completed session', async () => {
+    mockSyncSubscriptionFromEvent.mockResolvedValueOnce({
+      outcome: 'processed', userId: 'user-webhook',
+      subscription: { id: 'sub_completed', status: 'active' },
+    });
+    await processBillingWebhookEvent(createEvent({
+      type: 'checkout.session.completed',
+      data: { object: { id: 'cs_test_completed', subscription: 'sub_completed' } },
+    }), mockLog);
+    expect(mockMarkMintedCheckoutSessionTerminalByStripeSessionId).toHaveBeenCalledWith({
+      sessionId: 'cs_test_completed', status: 'complete',
+      subscriptionId: 'sub_completed', subscriptionTerminal: false,
+    }, mockLog);
+  });
+
   it('terminalizes expired Checkout Sessions without syncing entitlement from the row', async () => {
     const event = createEvent({
       type: 'checkout.session.expired',

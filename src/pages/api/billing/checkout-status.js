@@ -159,16 +159,18 @@ function isRetryableCheckoutStatusError(error) {
  * Best-effort local terminal marker for Stripe Checkout Sessions.
  *
  * Purpose: checkout-status observes terminal Stripe state only when the
- * success/cancel polling path calls this route, so it should release reusable
- * local pending rows when it can without making entitlement depend on them.
+ * success/cancel polling path calls this route. Completion is reserved until
+ * subscription proof passes the atomic resolver; entitlement stays independent.
  *
- * @param {{ userId: string, sessionId: string, status: string | null | undefined, log: object }} input
+ * @param {{ userId: string, sessionId: string, status: string | null | undefined, subscriptionId?: string, subscriptionTerminal?: boolean, log: object }} input
  * @returns {Promise<void>}
  */
 async function markTerminalCheckoutSessionQuietly({
   userId,
   sessionId,
   status,
+  subscriptionId,
+  subscriptionTerminal,
   log,
 }) {
   if (!TERMINAL_CHECKOUT_SESSION_STATUSES.has(status)) {
@@ -181,6 +183,7 @@ async function markTerminalCheckoutSessionQuietly({
         userId,
         sessionId,
         status,
+        ...(subscriptionId ? { subscriptionId, subscriptionTerminal: Boolean(subscriptionTerminal) } : {}),
       },
       log
     );
@@ -314,6 +317,8 @@ async function handler(req, res) {
       userId: req._rateLimitUser.id,
       sessionId: validationResult.data.sessionId,
       status: checkoutSessionStatus,
+      subscriptionId: checkoutSessionWasComplete
+        ? extractStripeSubscriptionId(checkoutSession.subscription) : undefined,
       log: req.log,
     });
   }
@@ -372,6 +377,15 @@ async function handler(req, res) {
       if (isTerminalReconcileOutcome(syncResult?.outcome)) {
         return sendSuccess(res, 200, { state: 'error' }, 'Checkout session could not be reconciled');
       }
+
+      await markTerminalCheckoutSessionQuietly({
+        userId: req._rateLimitUser.id,
+        sessionId: validationResult.data.sessionId,
+        status: 'complete',
+        subscriptionId: completedCheckoutSubscriptionId,
+        subscriptionTerminal: ['canceled', 'incomplete_expired'].includes(syncResult?.subscription?.status),
+        log: req.log,
+      });
 
       billingStatus = await loadBillingStatusOrThrow(
         req._rateLimitUser.id,

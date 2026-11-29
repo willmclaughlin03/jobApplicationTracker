@@ -195,13 +195,13 @@ SELECT is(
     JOIN pg_namespace AS n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public'
   ),
-  $expected$advance_billing_subscription_snapshot_version()|claim_billing_checkout_session(p_user_id uuid, p_plan text)|create_job_with_storage_quota(p_user_id uuid, p_job_data jsonb, p_storage_status text, p_active_job_limit integer, p_absolute_retained_job_limit integer)|delete_locked_jobs_for_terminal_free_user(p_user_id uuid, p_storage_status text, p_locked_delete_limit integer)|get_job_storage_counts_for_user(p_user_id uuid)|lock_billing_storage_transition()|lock_overflow_jobs_for_terminal_free_user(p_user_id uuid, p_storage_status text, p_active_job_limit integer, p_locked_reason text, p_locked_policy_version text)|merge_stripe_event_receipt(p_event_id text, p_event_type text, p_livemode boolean, p_stripe_event_created timestamp with time zone, p_result text)|resolve_canonical_storage_status_for_user(p_user_id uuid)|restore_locked_jobs_for_premium_user(p_user_id uuid, p_storage_status text, p_absolute_retained_job_limit integer, p_entitled_price_ids text[])|touch_billing_status_changed_at()|touch_billing_updated_at()|upsert_billing_subscription_authoritative(payload jsonb)|upsert_billing_subscription_if_newer_or_equal(payload jsonb)$expected$,
+  $expected$advance_billing_subscription_snapshot_version()|claim_billing_checkout_session(p_user_id uuid, p_plan text)|create_job_with_storage_quota(p_user_id uuid, p_job_data jsonb, p_storage_status text, p_active_job_limit integer, p_absolute_retained_job_limit integer)|delete_locked_jobs_for_terminal_free_user(p_user_id uuid, p_storage_status text, p_locked_delete_limit integer)|get_job_storage_counts_for_user(p_user_id uuid)|lock_billing_storage_transition()|lock_overflow_jobs_for_terminal_free_user(p_user_id uuid, p_storage_status text, p_active_job_limit integer, p_locked_reason text, p_locked_policy_version text)|merge_stripe_event_receipt(p_event_id text, p_event_type text, p_livemode boolean, p_stripe_event_created timestamp with time zone, p_result text)|resolve_billing_checkout_session(p_user_id uuid, p_session_id text, p_status text, p_subscription_id text, p_subscription_terminal boolean)|resolve_canonical_storage_status_for_user(p_user_id uuid)|restore_locked_jobs_for_premium_user(p_user_id uuid, p_storage_status text, p_absolute_retained_job_limit integer, p_entitled_price_ids text[])|touch_billing_status_changed_at()|touch_billing_updated_at()|upsert_billing_subscription_authoritative(payload jsonb)|upsert_billing_subscription_if_newer_or_equal(payload jsonb)$expected$,
   '31: final public function signatures match exactly'
 );
 
 SELECT ok(
   (
-    SELECT count(*) = 14
+    SELECT count(*) = 15
       AND bool_and(NOT p.prosecdef)
       AND bool_and(p.proconfig = ARRAY['search_path=pg_catalog, public']::text[])
     FROM pg_proc AS p
@@ -213,7 +213,7 @@ SELECT ok(
 
 SELECT is((SELECT array_agg(p.proname ORDER BY p.proname)::text FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND has_function_privilege('anon', p.oid, 'EXECUTE')), '{touch_billing_status_changed_at,touch_billing_updated_at}', '33: anon function execution inventory matches');
 SELECT is((SELECT array_agg(p.proname ORDER BY p.proname)::text FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND has_function_privilege('authenticated', p.oid, 'EXECUTE')), '{touch_billing_status_changed_at,touch_billing_updated_at}', '34: authenticated function execution inventory matches');
-SELECT is((SELECT count(*) FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND has_function_privilege('service_role', p.oid, 'EXECUTE')), 14::bigint, '35: service_role can execute every reviewed public function');
+SELECT is((SELECT count(*) FROM pg_proc AS p JOIN pg_namespace AS n ON n.oid = p.pronamespace WHERE n.nspname = 'public' AND has_function_privilege('service_role', p.oid, 'EXECUTE')), 15::bigint, '35: service_role can execute every reviewed public function');
 SELECT is(to_regprocedure('public.exec_sql(text)'), NULL::regprocedure, '36: arbitrary-SQL helper is absent');
 SELECT is(to_regprocedure('public.restore_locked_jobs_for_premium_user(uuid,text,integer)'), NULL::regprocedure, '37: stale three-argument restore overload is absent');
 SELECT ok(to_regprocedure('public.restore_locked_jobs_for_premium_user(uuid,text,integer,text[])') IS NOT NULL, '38: reviewed four-argument restore RPC exists');

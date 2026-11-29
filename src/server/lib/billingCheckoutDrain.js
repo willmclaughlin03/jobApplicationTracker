@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { logger as defaultLogger } from '../../shared/logger.js';
+import { BILLING_SUBSCRIPTION_STATUSES } from '../../shared/constants/billing.js';
 import { getStripeClient } from './stripeRuntime.js';
 import { supabaseAdmin } from './supabaseServer.js';
 import {
   BILLING_AUTHORITATIVE_SYNC_PURPOSES,
   BILLING_SYNC_MODES,
+  BILLING_WRITE_OUTCOMES,
   buildAuthoritativeSubscriptionSnapshot,
   formatStripeIdForLog,
   loadBillingStatusOrThrow,
@@ -155,8 +157,8 @@ async function loadOpenCheckoutSessions(limit) {
 /**
  * Mirror a Stripe-confirmed terminal Checkout Session status locally.
  *
- * Purpose: all local terminal writes stay conditional inside the billing
- * service helper on `status = open` and the Stripe Checkout Session id.
+ * Purpose: provider-confirmed expiration uses the billing service's atomic
+ * terminal resolver without requiring subscription proof.
  *
  * @param {{ stripeCheckoutSessionId: string }} localSession
  * @param {'complete' | 'expired'} status
@@ -213,7 +215,9 @@ async function expireOpenCheckoutSession(localSession, log) {
  * Reconcile a Stripe-complete Checkout Session as a real payment.
  *
  * Purpose: payment-wins races must flow through canonical subscription sync
- * instead of forcing a local expiration from the pending Checkout row.
+ * instead of forcing a local expiration from the pending Checkout row. Pass
+ * verified subscription proof to the resolver and require durable resolution
+ * before reporting success; a lost snapshot alone does not prove resolution.
  *
  * @param {object} localSession
  * @param {object} stripeSession
@@ -249,15 +253,38 @@ async function reconcileCompleteCheckoutSession(localSession, stripeSession, log
     },
     log
   );
-  const localUpdated = await mirrorTerminalCheckoutSession(
-    localSession,
-    CHECKOUT_SESSION_COMPLETE,
+  if (syncResult?.userId !== localSession.userId
+    || syncResult?.subscription?.id !== subscriptionId
+    || ![BILLING_WRITE_OUTCOMES.PROCESSED, BILLING_WRITE_OUTCOMES.SNAPSHOT_CHANGED]
+      .includes(syncResult?.outcome)) {
+    throw createCheckoutDrainError(
+      'Completed Checkout subscription could not be verified',
+      'BILLING_CHECKOUT_DRAIN_RECONCILIATION_UNCONFIRMED'
+    );
+  }
+
+  const terminalRow = await markMintedCheckoutSessionTerminalByStripeSessionId(
+    {
+      sessionId: localSession.stripeCheckoutSessionId,
+      status: CHECKOUT_SESSION_COMPLETE,
+      subscriptionId,
+      subscriptionTerminal: [
+        BILLING_SUBSCRIPTION_STATUSES.CANCELED,
+        BILLING_SUBSCRIPTION_STATUSES.INCOMPLETE_EXPIRED,
+      ].includes(syncResult.subscription.status),
+    },
     log
   );
+  if (!terminalRow?.resolvedAt) {
+    throw createCheckoutDrainError(
+      'Completed Checkout subscription remains unresolved',
+      'BILLING_CHECKOUT_DRAIN_RECONCILIATION_UNCONFIRMED'
+    );
+  }
 
   return {
     outcome: 'complete_reconciled',
-    localUpdated,
+    localUpdated: true,
     syncOutcome: syncResult?.outcome ?? null,
   };
 }

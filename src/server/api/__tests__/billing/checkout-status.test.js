@@ -504,6 +504,8 @@ describe('/api/billing/checkout-status handler', () => {
         userId: mockUser.id,
         sessionId: 'cs_test_a1Ae6ClgOkjygKwrf9B3L6IT',
         status: 'complete',
+        subscriptionId: 'sub_checkout_123',
+        subscriptionTerminal: false,
       },
       mockLog
     );

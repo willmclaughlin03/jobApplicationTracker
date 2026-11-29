@@ -20,6 +20,7 @@ process.env.BILLING_EMAIL_FINGERPRINT_SECRET = TEST_BILLING_EMAIL_FINGERPRINT_SE
 let mockStripeMode = 'test';
 
 const mockStripe = {
+  checkout: { sessions: { retrieve: jest.fn() } },
   customers: {
     create: jest.fn(),
     update: jest.fn(),
@@ -76,6 +77,7 @@ const {
   mapCheckoutStatus,
   PENDING_CHECKOUT_SESSION_OUTCOMES,
   reconcileSubscriptionEventConflict,
+  reconcilePendingCheckoutSession,
   recordStripeEventReceipt,
   redactStripeId,
   resolveStorageEntitlement,
@@ -306,6 +308,7 @@ describe('billingService', () => {
     mockStripe.customers.create.mockReset();
     mockStripe.customers.update.mockReset();
     mockStripe.subscriptions.retrieve.mockReset();
+    mockStripe.checkout.sessions.retrieve.mockReset();
     mockSupabaseAdmin.from.mockReset();
     mockSupabaseAdmin.rpc.mockReset();
     mockStripeMode = 'test';
@@ -504,6 +507,127 @@ describe('billingService', () => {
       ).rejects.toMatchObject({ code: 'BILLING_RPC_INVALID_RESPONSE' });
     });
 
+    it('accepts an atomic ineligible result without a session row', async () => {
+      useAdminClient(createSupabaseClient({ rpc: {
+        claim_billing_checkout_session: { data: { action: 'ineligible', session: null }, error: null },
+      } }));
+      await expect(claimPendingCheckoutSession({ userId, plan, checkoutAttemptNonce }, mockLog))
+        .resolves.toEqual({ outcome: 'ineligible', session: null });
+    });
+
+    it.each(['valid', 'wrong-customer', 'wrong-user', 'wrong-mode', 'wrong-livemode', 'provider-failure'])(
+      'only releases an expired reservation after provider ownership validation: %s', async scenario => {
+        const client = useAdminClient(createSupabaseClient({
+          billing_checkout_sessions: { maybeSingle: { data: openRow, error: null } },
+          billing_customers: { maybeSingle: { data: { user_id: userId, stripe_customer_id: 'cus_pending' }, error: null } },
+          billing_subscriptions: { maybeSingle: { data: null, error: null } },
+          rpc: { resolve_billing_checkout_session: {
+            data: { ...openRow, status: 'expired', resolved_at: '2030-01-01T00:00:00Z' }, error: null,
+          } },
+        }));
+        mockStripe.checkout.sessions.retrieve.mockResolvedValue({
+          id: openRow.stripe_checkout_session_id,
+          customer: scenario === 'wrong-customer' ? 'cus_other' : 'cus_pending',
+          client_reference_id: scenario === 'wrong-user' ? 'someone-else' : userId,
+          mode: scenario === 'wrong-mode' ? 'payment' : 'subscription',
+          livemode: scenario === 'wrong-livemode', status: 'expired',
+        });
+        if (scenario === 'provider-failure') {
+          mockStripe.checkout.sessions.retrieve.mockRejectedValueOnce(new Error('synthetic provider outage'));
+        }
+        const result = reconcilePendingCheckoutSession({ userId, sessionId: openRow.stripe_checkout_session_id }, mockLog);
+        if (scenario === 'valid') {
+          await expect(result).resolves.toBe(true);
+          expect(client.rpc).toHaveBeenCalledTimes(1);
+        } else {
+          await expect(result).rejects.toBeTruthy();
+          expect(client.rpc).not.toHaveBeenCalled();
+        }
+      }
+    );
+
+    it('passes verified subscription proof into the atomic completion resolver', async () => {
+      const client = useAdminClient(createSupabaseClient({ rpc: {
+        resolve_billing_checkout_session: { data: { ...openRow, status: 'complete' }, error: null },
+      } }));
+      await markMintedCheckoutSessionTerminal({
+        userId, sessionId: openRow.stripe_checkout_session_id, status: 'complete',
+        subscriptionId: 'sub_completed', subscriptionTerminal: true,
+      }, mockLog);
+      expect(client.rpcCallsByName.resolve_billing_checkout_session[0].args).toMatchObject({
+        p_user_id: userId, p_subscription_id: 'sub_completed', p_subscription_terminal: true,
+      });
+    });
+
+    /**
+     * Operator recovery must revisit complete rows that the open-only drain skips.
+     * Verify guarded sync, retained completion on failure, and durable resolution.
+     */
+    it.each([
+      { localStatus: 'open', status: 'active', resolved: true },
+      { localStatus: 'open', status: 'canceled', resolved: true },
+      { localStatus: 'open', status: 'incomplete_expired', resolved: true },
+      { localStatus: 'open', status: 'provider-failure', resolved: false },
+      { localStatus: 'complete', status: 'active', resolved: true },
+      { localStatus: 'complete', status: 'canceled', resolved: true },
+      { localStatus: 'complete', status: 'incomplete_expired', resolved: true },
+      { localStatus: 'complete', status: 'provider-failure', resolved: false },
+      { localStatus: 'complete', status: 'active', resolved: false },
+    ])(
+      'recovers $localStatus checkout with $status sync (resolved: $resolved)', async ({ localStatus, status, resolved }) => {
+        const customer = { maybeSingle: { data: { user_id: userId, stripe_customer_id: 'cus_pending' }, error: null } };
+        const completed = { ...openRow, status: 'complete', resolved_at: null };
+        const client = useAdminClient(createSupabaseClient({
+          billing_checkout_sessions: { maybeSingle: { data: { ...openRow, status: localStatus, resolved_at: null }, error: null } },
+          billing_customers: [customer, customer],
+          billing_subscriptions: { maybeSingle: { data: null, error: null } },
+          rpc: {
+            resolve_billing_checkout_session: [
+              { data: completed, error: null },
+              { data: { ...completed, resolved_at: resolved ? '2030-01-01T00:00:00Z' : null }, error: null },
+            ],
+            upsert_billing_subscription_authoritative: {
+              data: { applied: true, reason: 'applied', subscription: {
+                user_id: userId, stripe_subscription_id: 'sub_completed', status,
+              } }, error: null,
+            },
+          },
+        }));
+        mockStripe.checkout.sessions.retrieve.mockResolvedValue({
+          id: openRow.stripe_checkout_session_id, customer: 'cus_pending',
+          client_reference_id: userId, mode: 'subscription', livemode: false,
+          status: 'complete', subscription: 'sub_completed',
+        });
+        mockStripe.subscriptions.retrieve.mockResolvedValue({
+          id: 'sub_completed', customer: 'cus_pending', status, livemode: false,
+          cancel_at_period_end: false,
+          items: { data: [{ price: { id: 'price_premium_monthly' }, current_period_end: 1889827200 }] },
+        });
+        if (status === 'provider-failure') {
+          mockStripe.subscriptions.retrieve.mockRejectedValueOnce(new Error('temporary provider failure'));
+        }
+        const result = reconcilePendingCheckoutSession({ userId, sessionId: openRow.stripe_checkout_session_id }, mockLog);
+        if (status === 'provider-failure') {
+          await expect(result).rejects.toThrow('temporary provider failure');
+          expect(client.rpcCallsByName.resolve_billing_checkout_session).toHaveLength(1);
+        } else {
+          await expect(result).resolves.toBe(resolved);
+          expect(client.rpcCallsByName.upsert_billing_subscription_authoritative[0].args.payload)
+            .toMatchObject({ _expected_subscription_exists: false, _authoritative_sync_purpose: 'checkout_completion' });
+          expect(client.rpcCallsByName.resolve_billing_checkout_session[1].args).toMatchObject({
+            p_subscription_id: 'sub_completed', p_subscription_terminal: status !== 'active',
+          });
+        }
+        expect(client.buildersByTable.billing_checkout_sessions[0].state.eqArgs).toEqual([
+          ['user_id', userId],
+          ['stripe_checkout_session_id', openRow.stripe_checkout_session_id],
+        ]);
+        expect(client.rpcCallsByName.resolve_billing_checkout_session.every(
+          ({ args }) => args.p_status === 'complete'
+        )).toBe(true);
+      }
+    );
+
     it('finalizes a creating pending checkout session with persisted Stripe fields', async () => {
       const adminClient = useAdminClient(createSupabaseClient({
         billing_checkout_sessions: {
@@ -599,8 +723,8 @@ describe('billingService', () => {
 
     it('marks an open minted checkout session terminal by user and Stripe session id', async () => {
       const adminClient = useAdminClient(createSupabaseClient({
-        billing_checkout_sessions: {
-          maybeSingle: {
+        rpc: {
+          resolve_billing_checkout_session: {
             data: {
               ...openRow,
               status: 'complete',
@@ -624,20 +748,16 @@ describe('billingService', () => {
         stripeCheckoutSessionId: 'cs_test_pending_123',
         status: 'complete',
       }));
-      expect(adminClient.buildersByTable.billing_checkout_sessions[0].state.updatePayload).toEqual({
-        status: 'complete',
+      expect(adminClient.rpcCallsByName.resolve_billing_checkout_session[0].args).toEqual({
+        p_user_id: userId, p_session_id: 'cs_test_pending_123', p_status: 'complete',
+        p_subscription_id: null, p_subscription_terminal: false,
       });
-      expect(adminClient.buildersByTable.billing_checkout_sessions[0].state.eqArgs).toEqual([
-        ['user_id', userId],
-        ['stripe_checkout_session_id', 'cs_test_pending_123'],
-        ['status', 'open'],
-      ]);
     });
 
     it('returns null when no open minted checkout session can be marked terminal', async () => {
       useAdminClient(createSupabaseClient({
-        billing_checkout_sessions: {
-          maybeSingle: {
+        rpc: {
+          resolve_billing_checkout_session: {
             data: null,
             error: null,
           },
@@ -658,8 +778,8 @@ describe('billingService', () => {
 
     it('marks an open minted checkout session terminal by Stripe session id for webhooks', async () => {
       const adminClient = useAdminClient(createSupabaseClient({
-        billing_checkout_sessions: {
-          maybeSingle: {
+        rpc: {
+          resolve_billing_checkout_session: {
             data: {
               ...openRow,
               status: 'complete',
@@ -682,13 +802,10 @@ describe('billingService', () => {
         stripeCheckoutSessionId: 'cs_test_pending_123',
         status: 'complete',
       }));
-      expect(adminClient.buildersByTable.billing_checkout_sessions[0].state.updatePayload).toEqual({
-        status: 'complete',
+      expect(adminClient.rpcCallsByName.resolve_billing_checkout_session[0].args).toEqual({
+        p_user_id: null, p_session_id: 'cs_test_pending_123', p_status: 'complete',
+        p_subscription_id: null, p_subscription_terminal: false,
       });
-      expect(adminClient.buildersByTable.billing_checkout_sessions[0].state.eqArgs).toEqual([
-        ['stripe_checkout_session_id', 'cs_test_pending_123'],
-        ['status', 'open'],
-      ]);
     });
 
     it('rejects invalid terminal checkout session statuses before database work', async () => {
@@ -1318,6 +1435,10 @@ describe('billingService', () => {
             },
             error: null,
           },
+          resolve_billing_checkout_session: ({ args }) => ({
+            data: checkout ? { ...checkout, status: args.p_status, resolved_at: '2030-01-01T00:00:00Z' } : null,
+            error: null,
+          }),
         },
       });
     }
@@ -1390,9 +1511,8 @@ describe('billingService', () => {
       expect(result.error).toBeNull();
       expect(storage.status).toBe(STORAGE_STATUSES.FREE_UNSUBSCRIBED);
       expect(storage.lockEligible).toBe(false);
-      expect(client.buildersByTable.billing_checkout_sessions[0].state).toEqual(expect.objectContaining({
-        updatePayload: { status: 'expired' },
-        eqArgs: [['stripe_checkout_session_id', 'cs_test_abandoned'], ['status', 'open']],
+      expect(client.rpcCallsByName.resolve_billing_checkout_session[0].args).toEqual(expect.objectContaining({
+        p_status: 'expired', p_session_id: 'cs_test_abandoned',
       }));
     });
 
@@ -1420,9 +1540,8 @@ describe('billingService', () => {
         stripeCheckoutSessionId: 'cs_test_old_attempt',
         status: 'expired',
       }));
-      expect(client.buildersByTable.billing_checkout_sessions[0].state).toEqual(expect.objectContaining({
-        updatePayload: { status: 'expired' },
-        eqArgs: [['stripe_checkout_session_id', 'cs_test_old_attempt'], ['status', 'open']],
+      expect(client.rpcCallsByName.resolve_billing_checkout_session[0].args).toEqual(expect.objectContaining({
+        p_status: 'expired', p_session_id: 'cs_test_old_attempt',
       }));
       const storage = await resolveStorageStatus(userId, client, mockLog);
       expect(storage.status).toBe(STORAGE_STATUSES.PREMIUM_ACTIVE);

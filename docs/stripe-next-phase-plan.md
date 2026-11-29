@@ -2479,7 +2479,10 @@ procedures for these cases:
   and treat already-completed Sessions as real payments handled by the
   cancellation or manual refund-exception policy. The command runs two passes by
   default to catch requests already in flight when the halt began and redacts
-  Stripe Checkout Session ids in its printed summary.
+  Stripe Checkout Session ids in its printed summary. If a failed row is already
+  `complete` with `resolved_at IS NULL`, use
+  [Completed Checkout reservation recovery](#completed-checkout-reservation-recovery);
+  repeating this open-only drain will not select it.
 - Webhook rollback: disable or pause the Stripe endpoint only when continued
   delivery is harmful, record the timestamp and endpoint id, inspect Event
   Deliveries, deploy the fix, then re-enable and use Stripe Workbench or Stripe
@@ -2501,6 +2504,69 @@ procedures for these cases:
 - Secret rotation: roll the endpoint signing secret on a cadence or after any
   suspected leak, use Stripe's delayed-expiration window, verify deliveries
   during the overlap, then expire the old secret.
+
+#### Completed Checkout reservation recovery
+
+Use this procedure for `BILLING_CHECKOUT_DRAIN_RECONCILIATION_UNCONFIRMED`
+when the affected local row is `complete` and `resolved_at IS NULL`. The resolver
+can commit that state before the drain reports failure. The reservation still
+blocks another Checkout attempt; a later drain pass selecting only `open` rows
+cannot release it. This is an operator recovery step using the existing
+`reconcilePendingCheckoutSession` service helper, not a new HTTP endpoint.
+
+1. Keep `BILLING_CHECKOUT_DISABLED=true`. Correlate the failure's
+   `localCheckoutSessionId` with the row in the target database. This read-only
+   inventory excludes Checkout URLs and is bounded; page through additional
+   rows if necessary:
+
+   ```sql
+   SELECT id, user_id, stripe_checkout_session_id, status, resolved_at
+   FROM public.billing_checkout_sessions
+   WHERE status = 'complete' AND resolved_at IS NULL
+   ORDER BY id
+   LIMIT 100;
+   ```
+
+   Keep raw account/Stripe identifiers in the restricted operator console.
+   Inspect the matching Session and subscription in the correct Stripe account
+   and test/live mode. Confirm completion and the local customer/user mapping.
+   Resolve provider availability, configuration, mapping, or migration/permission
+   failures first. Do not change the row to `open` or `expired`, set `resolved_at`
+   manually, or delete the reservation to unblock a retry: payment may have occurred.
+2. From the matching release's repository root in a trusted server/operator
+   runtime, start the Node 22 REPL with `node`. Use installed dependencies and
+   the deployment's injected billing configuration and service credentials;
+   do not load or print `.env` files or paste secrets into commands. Replace the
+   two placeholders below with the identifiers from the same verified local row:
+
+   ```js
+   const { reconcilePendingCheckoutSession, getMintedCheckoutSessionForUser } = await import('./src/server/lib/billingService.js');
+   const target = { userId: '<local user_id>', sessionId: '<stripe_checkout_session_id>' };
+   const recovered = await reconcilePendingCheckoutSession(target);
+   const checked = await getMintedCheckoutSessionForUser(target);
+   ({ recovered, status: checked?.status, resolvedAt: checked?.resolvedAt ?? null });
+   ```
+
+   The helper accepts an already-complete local row, retrieves fresh Stripe
+   state, verifies ownership/mode, performs snapshot-guarded subscription sync,
+   and calls the service-only terminal resolver. It does not require reopening
+   Checkout or customer action. For a completed Session it preserves `complete`
+   and passes verified subscription proof; it does not expire or cancel payment.
+3. Success requires `recovered === true`, `status === 'complete'`, and a non-null
+   `resolvedAt` on the fresh read. Record the outcome and verify canonical local
+   subscription state against Stripe; the Checkout row itself grants no
+   entitlement. A canceled or `incomplete_expired` subscription can resolve the
+   reservation without granting paid access.
+4. If the helper throws, returns `false`, or the fresh read is still unresolved,
+   keep the reservation and incident open. After fixing a transient outage or
+   allowing a competing subscription write to finish, invoke the helper once
+   more with the same target and fresh reads. Persistent ownership/configuration
+   failures or conflicting subscriptions require the billing incident owner;
+   investigate through the existing cancellation/refund-exception policy without
+   fabricating expiration or subscription proof. A zero-row drain result or a
+   webhook resend is not proof of recovery: processed-event dedupe can skip a
+   resend. Close this recovery step only after verifying the durable row state;
+   resume Checkout under the wider incident runbook.
 
 ### Billing policy decisions
 

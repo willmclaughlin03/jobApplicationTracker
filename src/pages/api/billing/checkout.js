@@ -13,6 +13,7 @@ import {
   hashUserIdForIdempotency,
   loadBillingStatusOrThrow,
   PENDING_CHECKOUT_SESSION_OUTCOMES,
+  reconcilePendingCheckoutSession,
   waitForPendingCheckoutSessionOpen,
 } from '../../../server/lib/billingService.js';
 
@@ -194,7 +195,7 @@ async function handler(req, res) {
       return sendError(res, 409, 'CHECKOUT_SESSION_FAILED', ERROR_MESSAGES.CHECKOUT_SESSION_FAILED);
     }
 
-    const pendingCheckoutClaim = await claimPendingCheckoutSession(
+    let pendingCheckoutClaim = await claimPendingCheckoutSession(
       {
         userId: req._rateLimitUser.id,
         plan,
@@ -202,6 +203,26 @@ async function handler(req, res) {
       },
       req.log
     );
+
+    // Recover at most one old attempt. Every retry re-enters the atomic claim;
+    // provider failure or another unresolved row returns a retryable response.
+    if (pendingCheckoutClaim.outcome === PENDING_CHECKOUT_SESSION_OUTCOMES.RECONCILE) {
+      const resolved = await reconcilePendingCheckoutSession({
+        userId: req._rateLimitUser.id,
+        sessionId: pendingCheckoutClaim.session.stripeCheckoutSessionId,
+      }, req.log);
+      if (resolved) {
+        pendingCheckoutClaim = await claimPendingCheckoutSession({
+          userId: req._rateLimitUser.id, plan, checkoutAttemptNonce,
+        }, req.log);
+      }
+    }
+    if (pendingCheckoutClaim.outcome === PENDING_CHECKOUT_SESSION_OUTCOMES.INELIGIBLE) {
+      return sendError(res, 409, 'CHECKOUT_SESSION_FAILED', ERROR_MESSAGES.CHECKOUT_SESSION_FAILED);
+    }
+    if (pendingCheckoutClaim.outcome === PENDING_CHECKOUT_SESSION_OUTCOMES.RECONCILE) {
+      return sendError(res, 503, 'SERVICE_UNAVAILABLE', ERROR_MESSAGES.SERVICE_UNAVAILABLE);
+    }
 
     if (pendingCheckoutClaim.outcome === PENDING_CHECKOUT_SESSION_OUTCOMES.REUSED) {
       if (!pendingCheckoutClaim.session.checkoutUrl) {
