@@ -295,7 +295,8 @@ describeOrSkip('Suite H - Final paid-to-free storage degradation integration', (
   }
 
   /**
-   * Apply the complete jobs storage degradation migration stack.
+   * Apply the complete jobs storage degradation migration stack atomically.
+   * Strip outer transactions so exec_sql owns rollback for every fixture.
    *
    * @returns {Promise<void>}
    */
@@ -318,6 +319,7 @@ describeOrSkip('Suite H - Final paid-to-free storage degradation integration', (
       );
     }
 
+    const migrationSqlBodies = [];
     for (const migrationFile of FINAL_STORAGE_MIGRATION_FILES) {
       const migrationPath = join(MIGRATIONS_DIR, migrationFile);
 
@@ -325,17 +327,20 @@ describeOrSkip('Suite H - Final paid-to-free storage degradation integration', (
         throw new Error(`Missing migration fixture ${migrationFile}`);
       }
 
-      await execSql(readFileSync(migrationPath, 'utf8'));
+      migrationSqlBodies.push(readFileSync(migrationPath, 'utf8')
+        .replace(/^BEGIN;\r?\n/m, '')
+        .replace(/\r?\nCOMMIT;\s*$/, '\n'));
     }
 
     // Legacy fixtures redefine the resolver and create RPC. Apply the forward
     // policy last so this suite verifies the behavior deployed with the app.
-    // Strip only this fixture's outer transaction statements: exec_sql runs the
-    // entire remaining body atomically inside the single RPC transaction.
+    // Strip outer transactions from every body and submit one RPC so a failure
+    // also rolls back the legacy fixtures instead of leaving partial policy.
     const freeAccessMigrationSql = readFileSync(FREE_ACCESS_MIGRATION_PATH, 'utf8')
       .replace(/^BEGIN;\r?\n/m, '')
       .replace(/\r?\nCOMMIT;\s*$/, '\n');
-    await execSql(freeAccessMigrationSql);
+    migrationSqlBodies.push(freeAccessMigrationSql);
+    await execSql(migrationSqlBodies.join('\n\n'));
     await reloadPostgrestSchema();
   }
 

@@ -4,9 +4,10 @@
 -- CREATE OR REPLACE retains ownership and existing grants. Explicit ACLs below
 -- also keep these two RPCs service-only without requiring the separate ACL repair.
 -- No customer, subscription, checkout, or job data is rewritten.
+-- Let the migration runner commit the definitions, ACLs, and version together.
+-- Function replacements and explicit ACLs are safe to reapply after a rollback.
 -- Rollback: restore both prior function definitions and the prior app policy
 -- together during a maintenance window; never delete billing records to revert.
-BEGIN;
 
 -- Map trusted local billing rows to storage state under the per-user billing
 -- lock. A customer without a subscription permits Free creation but cannot
@@ -170,14 +171,11 @@ BEGIN
     hashtext('jobs_create_quota')
   );
 
-  SELECT COUNT(*)::integer
-  INTO active_count
-  FROM public.jobs
-  WHERE user_id = p_user_id
-    AND storage_state = 'active';
-
-  SELECT COUNT(*)::integer
-  INTO retained_count
+  -- Share one snapshot even when direct deletes do not take the quota lock.
+  SELECT
+    COUNT(*) FILTER (WHERE storage_state = 'active')::integer,
+    COUNT(*)::integer
+  INTO active_count, retained_count
   FROM public.jobs
   WHERE user_id = p_user_id;
 
@@ -256,5 +254,3 @@ REVOKE ALL ON FUNCTION public.resolve_canonical_storage_status_for_user(uuid) FR
 GRANT EXECUTE ON FUNCTION public.resolve_canonical_storage_status_for_user(uuid) TO service_role;
 REVOKE ALL ON FUNCTION public.create_job_with_storage_quota(uuid, jsonb, text, integer, integer) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.create_job_with_storage_quota(uuid, jsonb, text, integer, integer) TO service_role;
-
-COMMIT;
