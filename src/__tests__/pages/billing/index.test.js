@@ -261,6 +261,31 @@ describe('BillingPage', () => {
 
   afterEach(cleanup);
 
+  it.each(['Start checkout', 'Open billing portal'])(
+    'does not sign out the new account when an old %s request returns 401', async (buttonText) => {
+      allowCheckoutAndPortal();
+      const oldRequest = createDeferred();
+      mockApiPost.mockReturnValueOnce(oldRequest.promise);
+      const firstAuth = mockUseAuth();
+      const el = await renderBillingPage();
+      click(findButtonByText(el, buttonText));
+      const nextSignOut = jest.fn();
+      mockUseAuth.mockReturnValue({
+        user: { id: 'user-next', email: 'next@example.com' },
+        loading: false, signOut: nextSignOut,
+      });
+      await act(async () => root.render(React.createElement(BillingPage)));
+      await act(async () => {
+        oldRequest.resolve({ data: null, error: ERROR_MESSAGES.UNAUTHORIZED, meta: { status: 401 } });
+        await oldRequest.promise;
+      });
+      expect(firstAuth.signOut).not.toHaveBeenCalled();
+      expect(nextSignOut).not.toHaveBeenCalled();
+      expect(mockRouter.replace).not.toHaveBeenCalled();
+      expect(findButtonByText(el, buttonText).disabled).toBe(false);
+    }
+  );
+
   /** Verify malformed API statuses cannot render details or enable billing actions. */
   it.each([undefined, null, false, true, 0, 123, {}, []])(
     'shows an unavailable billing state for malformed status %p',

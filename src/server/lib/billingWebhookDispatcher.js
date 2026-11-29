@@ -310,9 +310,10 @@ async function repairStorageTransitionsAfterBillingDispatch(dispatchResult, log)
  * @param {string | null} sessionId
  * @param {'complete' | 'expired'} status
  * @param {object} log
+ * @param {object} [syncResult] Verified Stripe subscription proof for the atomic resolver.
  * @returns {Promise<void>}
  */
-async function terminalizeCheckoutSessionQuietly(sessionId, status, log) {
+async function terminalizeCheckoutSessionQuietly(sessionId, status, log, syncResult) {
   if (!sessionId) {
     return;
   }
@@ -322,6 +323,10 @@ async function terminalizeCheckoutSessionQuietly(sessionId, status, log) {
       {
         sessionId,
         status,
+        ...(syncResult?.subscription?.id ? {
+          subscriptionId: syncResult.subscription.id,
+          subscriptionTerminal: ['canceled', 'incomplete_expired'].includes(syncResult.subscription.status),
+        } : {}),
       },
       log
     );
@@ -494,7 +499,7 @@ async function dispatchCheckoutSessionCompletedEvent(event, log) {
       reason: 'checkout_subscription_missing',
     };
 
-  await terminalizeCheckoutSessionQuietly(checkoutSessionId, 'complete', log);
+  await terminalizeCheckoutSessionQuietly(checkoutSessionId, 'complete', log, syncResult);
 
   return syncResult;
 }

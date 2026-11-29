@@ -39,8 +39,8 @@ const NONCE_TWO = 'fedcba9876543210fedcba9876543210';
  * @param {{ navigate?: Function }} props - Optional navigation dependency.
  * @returns {React.ReactElement} Minimal rendered state marker.
  */
-function HookHarness({ navigate = mockNavigate }) {
-  latestHook = useBillingActions({ navigate });
+function HookHarness({ navigate = mockNavigate, accountId = 'account-a' }) {
+  latestHook = useBillingActions({ accountId, navigate });
 
   return React.createElement(
     'div',
@@ -305,6 +305,93 @@ describe('useBillingActions', () => {
       error: null,
     });
     expect(mockNavigate).not.toHaveBeenCalled();
+  });
+
+  it.each(['startCheckout', 'openPortal'])(
+    'ignores stale %s redirects and errors without releasing the new account action',
+    async (method) => {
+      const oldRequest = createDeferred();
+      const newRequest = createDeferred();
+      mockApiPost.mockReturnValueOnce(oldRequest.promise).mockReturnValueOnce(newRequest.promise);
+      await renderHook();
+      let oldAction;
+      act(() => { oldAction = latestHook[method]('premium_monthly'); });
+      await act(async () => {
+        root.render(React.createElement(HookHarness, { accountId: 'account-b' }));
+      });
+      expect(latestHook.actionLoading).toBe('');
+      let newAction;
+      act(() => { newAction = latestHook.openPortal(); });
+      await act(async () => {
+        oldRequest.resolve(buildRedirectSuccess());
+        expect((await oldAction).status).toBe(BILLING_ACTION_RESULT_STATUSES.IGNORED);
+      });
+      expect(mockNavigate).not.toHaveBeenCalled();
+      expect(latestHook.actionLoading).toBe('portal');
+      expect((await callHook('startCheckout', 'premium_monthly')).status)
+        .toBe(BILLING_ACTION_RESULT_STATUSES.IGNORED);
+      expect(mockApiPost).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        newRequest.resolve(buildRedirectSuccess('https://billing.stripe.com/session_b'));
+        expect((await newAction).status).toBe(BILLING_ACTION_RESULT_STATUSES.REDIRECTING);
+      });
+      expect(mockNavigate).toHaveBeenCalledTimes(1);
+      expect(mockNavigate).toHaveBeenCalledWith('https://billing.stripe.com/session_b');
+    }
+  );
+
+  it.each(['startCheckout', 'openPortal'])(
+    'discards the previous account unauthorized %s outcome', async (method) => {
+      const deferred = createDeferred();
+      mockApiPost.mockReturnValue(deferred.promise);
+      await renderHook();
+      let action;
+      act(() => { action = latestHook[method]('premium_monthly'); });
+      await act(async () => {
+        root.render(React.createElement(HookHarness, { accountId: 'account-b' }));
+      });
+      await act(async () => {
+        deferred.resolve(buildApiError('UNAUTHORIZED', 401));
+        expect(await action).toEqual({ status: BILLING_ACTION_RESULT_STATUSES.IGNORED, error: null });
+      });
+      expect(latestHook.actionError).toBeNull();
+      expect(latestHook.actionLoading).toBe('');
+      expect(mockNavigate).not.toHaveBeenCalled();
+    }
+  );
+
+  it('invalidates A-to-B-to-A responses and does not submit without an identity', async () => {
+    const deferred = createDeferred();
+    mockApiPost.mockReturnValue(deferred.promise);
+    await renderHook();
+    let action;
+    act(() => { action = latestHook.startCheckout('premium_monthly'); });
+    for (const accountId of ['account-b', null, 'account-a']) {
+      await act(async () => root.render(React.createElement(HookHarness, { accountId })));
+      if (accountId === null) {
+        expect((await callHook('openPortal')).status).toBe(BILLING_ACTION_RESULT_STATUSES.IGNORED);
+      }
+    }
+    await act(async () => {
+      deferred.resolve(buildRedirectSuccess());
+      expect((await action).status).toBe(BILLING_ACTION_RESULT_STATUSES.IGNORED);
+    });
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves a pending action across same-account rerenders', async () => {
+    const deferred = createDeferred();
+    mockApiPost.mockReturnValue(deferred.promise);
+    await renderHook();
+    let action;
+    act(() => { action = latestHook.startCheckout('premium_monthly'); });
+    await act(async () => root.render(React.createElement(HookHarness, { accountId: 'account-a' })));
+    await act(async () => {
+      deferred.resolve(buildRedirectSuccess());
+      expect((await action).status).toBe(BILLING_ACTION_RESULT_STATUSES.REDIRECTING);
+    });
+    expect(mockNavigate).toHaveBeenCalledTimes(1);
   });
 
   it.each([

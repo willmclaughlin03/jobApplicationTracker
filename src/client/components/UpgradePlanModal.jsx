@@ -37,6 +37,7 @@ function isUnauthorizedStatusResult(result) {
  *
  * @param {object} props - Modal visibility, plan metadata, and parent callbacks.
  * @param {boolean} props.isOpen - Whether the modal session is visible.
+ * @param {string|null} props.accountId - Current authenticated identity for async guards.
  * @param {object} props.plan - Frozen plan-catalog entry used for Checkout.
  * @param {Function} props.onClose - Dismisses an idle modal session.
  * @param {Function} props.onUnauthorized - Runs Dashboard auth recovery.
@@ -45,6 +46,7 @@ function isUnauthorizedStatusResult(result) {
  */
 export default function UpgradePlanModal({
   isOpen,
+  accountId,
   plan,
   onClose,
   onUnauthorized,
@@ -55,6 +57,12 @@ export default function UpgradePlanModal({
     UPGRADE_ELIGIBILITY_STATES.CHECKING
   );
   const requestGenerationRef = useRef(0);
+  const accountRef = useRef(accountId);
+  if (accountRef.current !== accountId) {
+    accountRef.current = accountId;
+    requestGenerationRef.current += 1;
+    setEligibilityState(UPGRADE_ELIGIBILITY_STATES.CHECKING);
+  }
   const isOpenRef = useRef(isOpen);
   const onUnauthorizedRef = useRef(onUnauthorized);
   isOpenRef.current = isOpen;
@@ -65,7 +73,7 @@ export default function UpgradePlanModal({
     retryAfterSeconds,
     resetActionState,
     startCheckout,
-  } = useBillingActions();
+  } = useBillingActions({ accountId });
   const checkoutActive = actionLoading === BILLING_PAGE_ACTIONS.CHECKOUT;
 
   // Keep async status and Checkout handlers connected to the latest callback
@@ -96,7 +104,7 @@ export default function UpgradePlanModal({
    * @returns {Promise<void>}
    */
   const readBillingStatus = useCallback(async () => {
-    if (!isOpenRef.current) {
+    if (!isOpenRef.current || !accountRef.current) {
       return;
     }
 
@@ -167,7 +175,7 @@ export default function UpgradePlanModal({
     return () => {
       requestGenerationRef.current += 1;
     };
-  }, [isOpen, readBillingStatus, resetActionState]);
+  }, [accountId, isOpen, readBillingStatus, resetActionState]);
 
   /**
    * Start Checkout for an eligible plan and route typed outcomes safely.
@@ -186,9 +194,11 @@ export default function UpgradePlanModal({
       return;
     }
 
+    const requestGeneration = requestGenerationRef.current;
     const outcome = await startCheckout(plan.planId);
 
-    if (outcome.status !== BILLING_ACTION_RESULT_STATUSES.ERROR) {
+    if (!isOpenRef.current || requestGenerationRef.current !== requestGeneration
+      || outcome.status !== BILLING_ACTION_RESULT_STATUSES.ERROR) {
       return;
     }
 

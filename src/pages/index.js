@@ -556,6 +556,7 @@ export default function Dashboard() {
           />
         </div>
         <UpgradePlanModal
+          accountId={user.id}
           isOpen={upgradeModalOpen}
           plan={PREMIUM_MONTHLY_PLAN}
           onClose={handleUpgradeModalClose}
