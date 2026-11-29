@@ -1117,6 +1117,9 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     // RPC transaction. The disposable-project gate above must pass first.
     await execSql(readFileSync(join(process.cwd(), 'supabase', 'migrations',
       '20261129000000_guard_checkout_claim_reconciliation.sql'), 'utf8'));
+    // A separate RPC commits the column change before the index scan begins.
+    await execSql(readFileSync(join(process.cwd(), 'supabase', 'migrations',
+      '20261129000100_index_unresolved_checkout_sessions.sql'), 'utf8'));
     await reloadPostgrestSchema();
 
     clientA = await signInAsUser(createClient, serviceClient, USER_A_EMAIL);
@@ -3021,6 +3024,49 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     });
     expect(retry.error).toBeNull();
     expect(retry.data.action).toBe('claimed');
+  });
+
+  /**
+   * Reproduce expiry after transaction start using the database clock only.
+   * Holding the claim's advisory locks across the delay gives the function an
+   * expired row whose expiry is still later than now(); the old comparison
+   * incorrectly reused it. Fixed SQL literals keep user input out of execSql.
+   */
+  test('claim reconciles a session that expires after its transaction starts', async () => {
+    const checkoutUserId = await createTempUser('billing-claim-clock');
+    const inserted = await serviceClient.from('billing_checkout_sessions').insert({
+      user_id: checkoutUserId, plan: 'premium_monthly', status: 'open',
+      stripe_checkout_session_id: 'cs_test_claim_clock_regression',
+      checkout_url: 'https://checkout.stripe.test/claim-clock-regression',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(inserted.error).toBeNull();
+
+    await execSql(`
+      DO $test$
+      DECLARE
+        checkout_user_id uuid;
+        claim jsonb;
+      BEGIN
+        SELECT user_id INTO STRICT checkout_user_id FROM public.billing_checkout_sessions
+        WHERE stripe_checkout_session_id = 'cs_test_claim_clock_regression';
+        PERFORM pg_advisory_xact_lock(hashtext(checkout_user_id::text), hashtext('billing_storage_transition'));
+        PERFORM pg_advisory_xact_lock(hashtext(checkout_user_id::text), hashtext('premium_monthly'));
+        UPDATE public.billing_checkout_sessions
+        SET expires_at = pg_catalog.clock_timestamp() + interval '100 milliseconds'
+        WHERE stripe_checkout_session_id = 'cs_test_claim_clock_regression';
+        PERFORM pg_sleep(0.2);
+        claim := public.claim_billing_checkout_session(checkout_user_id, 'premium_monthly');
+        IF claim->>'action' IS DISTINCT FROM 'reconcile' THEN
+          RAISE EXCEPTION 'Claim reused a session that expired after transaction start';
+        END IF;
+      END;
+      $test$;
+    `);
+    const session = await serviceClient.from('billing_checkout_sessions')
+      .select('status, resolved_at').eq('user_id', checkoutUserId).single();
+    expect(session.error).toBeNull();
+    expect(session.data).toEqual({ status: 'open', resolved_at: null });
   });
 
   test('completion stays reserved across concurrent claims until its subscription resolves', async () => {

@@ -25,6 +25,10 @@ jest.mock('../billingService.js', () => ({
   BILLING_SYNC_MODES: {
     AUTHORITATIVE: 'authoritative',
   },
+  BILLING_WRITE_OUTCOMES: {
+    PROCESSED: 'processed',
+    SNAPSHOT_CHANGED: 'snapshot_changed',
+  },
   buildAuthoritativeSubscriptionSnapshot: mockBuildAuthoritativeSubscriptionSnapshot,
   formatStripeIdForLog: mockFormatStripeIdForLog,
   loadBillingStatusOrThrow: mockLoadBillingStatusOrThrow,
@@ -99,10 +103,15 @@ describe('billingCheckoutDrain', () => {
     mockMarkMintedCheckoutSessionTerminalByStripeSessionId.mockResolvedValue({
       id: 42,
       status: 'expired',
+      resolvedAt: '2026-11-29T12:00:00.000Z',
     });
     mockLoadBillingStatusOrThrow.mockResolvedValue({ subscription: null });
     mockBuildAuthoritativeSubscriptionSnapshot.mockReturnValue({ exists: false });
-    mockSyncSubscriptionFromStripe.mockResolvedValue({ outcome: 'processed' });
+    mockSyncSubscriptionFromStripe.mockResolvedValue({
+      outcome: 'processed',
+      userId: 'user-drain-123',
+      subscription: { id: 'sub_paid', status: 'active' },
+    });
   });
 
   it('enumerates locally open Checkout Sessions and expires Stripe-open Sessions before mirroring locally', async () => {
@@ -124,6 +133,7 @@ describe('billingCheckoutDrain', () => {
     expect(builder.limit).toHaveBeenCalledWith(25);
     expect(mockRetrieveCheckoutSession).toHaveBeenCalledWith('cs_test_open_123');
     expect(mockExpireCheckoutSession).toHaveBeenCalledWith('cs_test_open_123');
+    expect(mockSyncSubscriptionFromStripe).not.toHaveBeenCalled();
     expect(mockMarkMintedCheckoutSessionTerminalByStripeSessionId).toHaveBeenCalledWith(
       {
         sessionId: 'cs_test_open_123',
@@ -146,14 +156,17 @@ describe('billingCheckoutDrain', () => {
     mockRetrieveCheckoutSession.mockResolvedValue({
       id: row.stripe_checkout_session_id,
       status: 'complete',
-      subscription: 'sub_checkout_complete_123',
+      subscription: 'sub_paid',
+    });
+    mockMarkMintedCheckoutSessionTerminalByStripeSessionId.mockResolvedValue({
+      id: 42, status: 'complete', resolvedAt: '2026-11-29T12:00:00.000Z',
     });
 
     const summary = await drainOpenCheckoutSessions({}, mockLog);
 
     expect(mockExpireCheckoutSession).not.toHaveBeenCalled();
     expect(mockSyncSubscriptionFromStripe).toHaveBeenCalledWith(
-      'sub_checkout_complete_123',
+      'sub_paid',
       {
         mode: 'authoritative',
         expectedUserId: 'user-drain-123',
@@ -166,6 +179,8 @@ describe('billingCheckoutDrain', () => {
       {
         sessionId: 'cs_test_complete_123',
         status: 'complete',
+        subscriptionId: 'sub_paid',
+        subscriptionTerminal: false,
       },
       mockLog
     );
@@ -181,6 +196,82 @@ describe('billingCheckoutDrain', () => {
     }));
   });
 
+  /**
+   * Exercise verified terminal proof after a lost subscription snapshot.
+   * The resolver may release an old terminal subscription without replacing
+   * the account's newer subscription; Stripe completion remains authoritative.
+   */
+  it.each(['canceled', 'incomplete_expired'])(
+    'passes verified %s subscription proof even when the snapshot changed', async (status) => {
+      mockOpenRows([createOpenRow()]);
+      mockRetrieveCheckoutSession.mockResolvedValue({ status: 'complete', subscription: 'sub_paid' });
+      mockSyncSubscriptionFromStripe.mockResolvedValue({
+        outcome: 'snapshot_changed', userId: 'user-drain-123',
+        subscription: { id: 'sub_paid', status },
+      });
+      mockMarkMintedCheckoutSessionTerminalByStripeSessionId.mockResolvedValue({
+        status: 'complete', resolvedAt: '2026-11-29T12:00:00.000Z',
+      });
+
+      const summary = await drainOpenCheckoutSessions({}, mockLog);
+
+      expect(mockMarkMintedCheckoutSessionTerminalByStripeSessionId).toHaveBeenCalledWith({
+        sessionId: 'cs_test_open_123', status: 'complete',
+        subscriptionId: 'sub_paid', subscriptionTerminal: true,
+      }, mockLog);
+      expect(summary).toEqual(expect.objectContaining({ complete: 1, failed: 0 }));
+    }
+  );
+
+  /**
+   * A successful sync or row write is insufficient while the resolver has no
+   * durable resolvedAt marker. Cover missing rows and a lost-snapshot result.
+   */
+  it.each([
+    ['processed', null],
+    ['processed', { status: 'complete', resolvedAt: null }],
+    ['snapshot_changed', { status: 'complete', resolvedAt: null }],
+  ])('reports failure for unresolved completion after %s', async (outcome, terminalRow) => {
+    mockOpenRows([createOpenRow()]);
+    mockRetrieveCheckoutSession.mockResolvedValue({ status: 'complete', subscription: 'sub_paid' });
+    mockSyncSubscriptionFromStripe.mockResolvedValue({
+      outcome, userId: 'user-drain-123', subscription: { id: 'sub_paid', status: 'active' },
+    });
+    mockMarkMintedCheckoutSessionTerminalByStripeSessionId.mockResolvedValue(terminalRow);
+
+    const summary = await drainOpenCheckoutSessions({}, mockLog);
+
+    expect(summary).toEqual(expect.objectContaining({ complete: 0, failed: 1 }));
+    expect(summary.results[0]).toEqual(expect.objectContaining({
+      outcome: 'failed', errorCode: 'BILLING_CHECKOUT_DRAIN_RECONCILIATION_UNCONFIRMED',
+    }));
+    expect(mockExpireCheckoutSession).not.toHaveBeenCalled();
+  });
+
+  /**
+   * Reject unverified ownership, subscription identity, and skipped syncs before
+   * supplying terminal proof, even if the resolver mock would return success.
+   */
+  it.each([
+    { userId: null, outcome: 'customer_not_found' },
+    { userId: 'another-user' },
+    { subscription: null },
+    { subscription: { id: 'sub_other', status: 'canceled' } },
+    { outcome: 'unsupported_status_ignored' },
+  ])('does not resolve completion with unverified sync result %j', async (overrides) => {
+    mockOpenRows([createOpenRow()]);
+    mockRetrieveCheckoutSession.mockResolvedValue({ status: 'complete', subscription: 'sub_paid' });
+    mockSyncSubscriptionFromStripe.mockResolvedValue({
+      outcome: 'processed', userId: 'user-drain-123',
+      subscription: { id: 'sub_paid', status: 'active' }, ...overrides,
+    });
+
+    const summary = await drainOpenCheckoutSessions({}, mockLog);
+
+    expect(mockMarkMintedCheckoutSessionTerminalByStripeSessionId).not.toHaveBeenCalled();
+    expect(summary).toEqual(expect.objectContaining({ complete: 0, failed: 1 }));
+  });
+
   it('mirrors Stripe-expired Sessions locally without calling expire again', async () => {
     const row = createOpenRow({
       stripe_checkout_session_id: 'cs_test_expired_123',
@@ -194,6 +285,7 @@ describe('billingCheckoutDrain', () => {
     const summary = await drainOpenCheckoutSessions({}, mockLog);
 
     expect(mockExpireCheckoutSession).not.toHaveBeenCalled();
+    expect(mockSyncSubscriptionFromStripe).not.toHaveBeenCalled();
     expect(mockMarkMintedCheckoutSessionTerminalByStripeSessionId).toHaveBeenCalledWith(
       {
         sessionId: 'cs_test_expired_123',

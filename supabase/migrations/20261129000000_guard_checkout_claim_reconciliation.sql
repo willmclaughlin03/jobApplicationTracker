@@ -1,10 +1,9 @@
 -- Keep paid/completed attempts reserved until their subscription is reconciled.
 -- The runner owns the transaction; historical rows are verified lazily, not guessed.
+-- Apply with billing traffic/workers paused, then deploy the compatible app before
+-- resuming traffic. See the coordinated cutover in docs/stripe-phase2-handoff.md.
 ALTER TABLE public.billing_checkout_sessions
   ADD COLUMN IF NOT EXISTS resolved_at timestamptz;
-CREATE INDEX IF NOT EXISTS billing_checkout_sessions_unresolved_user_plan_idx
-  ON public.billing_checkout_sessions (user_id, plan, created_at DESC, id DESC)
-  WHERE status IN ('complete', 'expired') AND resolved_at IS NULL;
 
 -- Serialize eligibility and checkout claims with canonical subscription writers.
 -- Time alone cannot prove an open session expired: it might already have completed.
@@ -49,7 +48,7 @@ BEGIN
   IF FOUND THEN
     RETURN jsonb_build_object('action', CASE
       WHEN current_session.status = 'creating' THEN 'creating'
-      WHEN current_session.expires_at <= pg_catalog.now() THEN 'reconcile'
+      WHEN current_session.expires_at <= pg_catalog.clock_timestamp() THEN 'reconcile'
       ELSE 'reused' END, 'session', to_jsonb(current_session));
   END IF;
 
