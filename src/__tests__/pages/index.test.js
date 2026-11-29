@@ -654,7 +654,9 @@ describe('Dashboard billing entry integration', () => {
     expect(upgradeButton.getAttribute('aria-haspopup')).toBe('dialog');
     expect(upgradeButton.getAttribute('aria-expanded')).toBe('false');
     expect(element.textContent).not.toContain('Resume');
-    expect(mockLatestUpgradeModalProps).toMatchObject({ isOpen: false });
+    expect(mockLatestUpgradeModalProps).toMatchObject({
+      isOpen: false, accountId: mockUseAuth().user.id,
+    });
     expect(mockLatestUpgradeModalProps.plan).toBe(
       PLAN_CATALOG[BILLING_PLANS.PREMIUM_MONTHLY]
     );

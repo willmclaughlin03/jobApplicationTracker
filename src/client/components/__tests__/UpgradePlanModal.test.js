@@ -110,6 +110,7 @@ function renderModal(props = {}) {
 
   act(() => {
     root.render(React.createElement(UpgradePlanModal, {
+      accountId: 'account-a',
       isOpen: true,
       plan: TEST_PLAN,
       onClose: jest.fn(),
@@ -130,7 +131,7 @@ function renderModal(props = {}) {
  */
 function rerenderModal(props) {
   act(() => {
-    root.render(React.createElement(UpgradePlanModal, props));
+    root.render(React.createElement(UpgradePlanModal, { accountId: 'account-a', ...props }));
   });
 }
 
@@ -216,6 +217,52 @@ describe('UpgradePlanModal', () => {
   });
 
   afterEach(cleanup);
+
+  it('rereads eligibility on account change and ignores the previous account 401', async () => {
+    const oldRead = createDeferred();
+    const newRead = createDeferred();
+    mockApiGet.mockReturnValueOnce(oldRead.promise).mockReturnValueOnce(newRead.promise);
+    const props = {
+      isOpen: true, plan: TEST_PLAN, onClose: jest.fn(),
+      onUnauthorized: jest.fn(), onGoToBilling: jest.fn(),
+    };
+    renderModal(props);
+    rerenderModal({ ...props, accountId: 'account-b' });
+    expect(mockApiGet).toHaveBeenCalledTimes(2);
+    expect(mockUseBillingActions).toHaveBeenLastCalledWith({ accountId: 'account-b' });
+    await act(async () => {
+      oldRead.resolve({ error: ERROR_MESSAGES.UNAUTHORIZED, meta: { status: 401 } });
+      await oldRead.promise;
+    });
+    expect(props.onUnauthorized).not.toHaveBeenCalled();
+    await act(async () => {
+      newRead.resolve(buildStatusSuccess());
+      await newRead.promise;
+    });
+    expect(findButtonByText(container, 'Upgrade').disabled).toBe(false);
+    rerenderModal({ ...props, accountId: 'account-b' });
+    expect(mockApiGet).toHaveBeenCalledTimes(2);
+  });
+
+  it('discards an old modal action outcome before invoking the new auth callback', async () => {
+    const action = createDeferred();
+    mockStartCheckout.mockReturnValueOnce(action.promise);
+    const oldUnauthorized = jest.fn();
+    const newUnauthorized = jest.fn();
+    renderModal({ onUnauthorized: oldUnauthorized });
+    await flushEffects();
+    click(findButtonByText(container, 'Upgrade'));
+    rerenderModal({
+      isOpen: true, accountId: 'account-b', plan: TEST_PLAN,
+      onClose: jest.fn(), onUnauthorized: newUnauthorized, onGoToBilling: jest.fn(),
+    });
+    await act(async () => {
+      action.resolve({ status: 'error', error: { code: 'UNAUTHORIZED', httpStatus: 401 } });
+      await action.promise;
+    });
+    expect(oldUnauthorized).not.toHaveBeenCalled();
+    expect(newUnauthorized).not.toHaveBeenCalled();
+  });
 
   it('does not read status while closed and reads once when opened', async () => {
     const baseProps = {

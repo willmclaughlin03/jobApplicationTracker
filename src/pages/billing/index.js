@@ -13,7 +13,7 @@ export async function getServerSideProps({ res }) {
 }
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import { ArrowLeft, ArrowRight, CreditCard, Download, ExternalLink } from 'lucide-react';
 import { z } from 'zod';
@@ -108,6 +108,10 @@ function formatDate(value) {
 export default function BillingPage() {
   const router = useRouter();
   const { user, loading: authLoading, signOut } = useAuth();
+  const actionIdentityRef = useRef({ accountId: user?.id ?? null });
+  if (actionIdentityRef.current.accountId !== (user?.id ?? null)) {
+    actionIdentityRef.current = { accountId: user?.id ?? null };
+  }
   const [billingStatus, setBillingStatus] = useState(null);
   const [storageSummary, setStorageSummary] = useState(null);
   const [loadState, setLoadState] = useState(BILLING_PAGE_LOAD_STATES.LOADING);
@@ -121,7 +125,7 @@ export default function BillingPage() {
     resetActionState,
     startCheckout,
     openPortal,
-  } = useBillingActions();
+  } = useBillingActions({ accountId: user?.id ?? null });
 
   useEffect(() => {
     if (!authLoading && !user) {
@@ -281,8 +285,9 @@ export default function BillingPage() {
       return;
     }
 
+    const identity = actionIdentityRef.current;
     const outcome = await startCheckout(BILLING_PLANS.PREMIUM_MONTHLY);
-    await handleBillingActionOutcome(outcome);
+    if (actionIdentityRef.current === identity) await handleBillingActionOutcome(outcome);
   };
 
   /**
@@ -302,8 +307,9 @@ export default function BillingPage() {
       return;
     }
 
+    const identity = actionIdentityRef.current;
     const outcome = await openPortal();
-    await handleBillingActionOutcome(outcome);
+    if (actionIdentityRef.current === identity) await handleBillingActionOutcome(outcome);
   };
 
   if (authLoading) {
