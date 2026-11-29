@@ -40,6 +40,7 @@ const BILLING_CHECKOUT_SESSION_SELECT = [
   'checkout_url',
   'status',
   'expires_at',
+  'resolved_at',
   'created_at',
   'updated_at',
 ].join(', ');
@@ -97,6 +98,8 @@ export const PENDING_CHECKOUT_SESSION_OUTCOMES = Object.freeze({
   CLAIMED: 'claimed',
   REUSED: 'reused',
   CREATING: 'creating',
+  RECONCILE: 'reconcile',
+  INELIGIBLE: 'ineligible',
 });
 
 const ALLOWED_BILLING_STATUSES = new Set(Object.values(BILLING_SUBSCRIPTION_STATUSES));
@@ -202,6 +205,7 @@ const pendingCheckoutSessionRowSchema = z.object({
   checkout_url: z.string().trim().url().nullable().optional(),
   status: z.enum(PENDING_CHECKOUT_SESSION_STATUS_VALUES),
   expires_at: nonEmptyStringSchema.nullable().optional(),
+  resolved_at: nonEmptyStringSchema.nullable().optional(),
   created_at: nonEmptyStringSchema.optional(),
   updated_at: nonEmptyStringSchema.optional(),
 }).passthrough();
@@ -232,6 +236,8 @@ const pendingCheckoutTerminalInputSchema = z.object({
     PENDING_CHECKOUT_SESSION_STATUSES.COMPLETE,
     PENDING_CHECKOUT_SESSION_STATUSES.EXPIRED,
   ]),
+  subscriptionId: nonEmptyStringSchema.regex(/^sub_\S+$/).optional(),
+  subscriptionTerminal: z.boolean().optional(),
 });
 const pendingCheckoutTerminalBySessionIdInputSchema = z.object({
   sessionId: nonEmptyStringSchema,
@@ -239,6 +245,8 @@ const pendingCheckoutTerminalBySessionIdInputSchema = z.object({
     PENDING_CHECKOUT_SESSION_STATUSES.COMPLETE,
     PENDING_CHECKOUT_SESSION_STATUSES.EXPIRED,
   ]),
+  subscriptionId: nonEmptyStringSchema.regex(/^sub_\S+$/).optional(),
+  subscriptionTerminal: z.boolean().optional(),
 });
 const pendingCheckoutWaitInputSchema = z.object({
   userId: nonEmptyStringSchema,
@@ -745,6 +753,7 @@ function normalizePendingCheckoutSessionRow(row, message) {
     checkoutUrl: parsedRow.data.checkout_url ?? null,
     status: parsedRow.data.status,
     expiresAt: parsedRow.data.expires_at ?? null,
+    resolvedAt: parsedRow.data.resolved_at ?? null,
     createdAt: parsedRow.data.created_at ?? null,
     updatedAt: parsedRow.data.updated_at ?? null,
   };
@@ -789,6 +798,11 @@ function normalizeStripeEventReceiptRow(row, message) {
  */
 function normalizePendingCheckoutClaimRpcData(data) {
   const normalizedData = normalizeRpcJsonData(data);
+
+  if (normalizedData?.action === PENDING_CHECKOUT_SESSION_OUTCOMES.INELIGIBLE
+    && normalizedData.session === null) {
+    return { outcome: PENDING_CHECKOUT_SESSION_OUTCOMES.INELIGIBLE, session: null };
+  }
 
   if (
     !normalizedData
@@ -2507,10 +2521,10 @@ export async function getMintedCheckoutSessionForUser(input, log = defaultLogger
  * Mark a locally minted Checkout Session as terminal after Stripe confirms it.
  *
  * Purpose: a reused checkout URL must remain available only while Stripe still
- * considers that Checkout Session open, so terminal Stripe statuses release the
- * active local user-plan claim without granting entitlement from this row.
+ * considers that Checkout Session open. Completed rows remain reserved until
+ * the atomic resolver confirms their subscription; this row grants no entitlement.
  *
- * @param {{ userId: string, sessionId: string, status: 'complete' | 'expired' }} input
+ * @param {{ userId: string, sessionId: string, status: 'complete' | 'expired', subscriptionId?: string, subscriptionTerminal?: boolean }} input
  * @param {object} log
  * @returns {Promise<object | null>}
  */
@@ -2524,14 +2538,7 @@ export async function markMintedCheckoutSessionTerminal(input, log = defaultLogg
   const userIdHash = hashUserIdForLog(parsedInput.data.userId);
 
   try {
-    const { data, error } = await supabaseAdmin
-      .from('billing_checkout_sessions')
-      .update({ status: parsedInput.data.status })
-      .eq('user_id', parsedInput.data.userId)
-      .eq('stripe_checkout_session_id', parsedInput.data.sessionId)
-      .eq('status', PENDING_CHECKOUT_SESSION_STATUSES.OPEN)
-      .select(BILLING_CHECKOUT_SESSION_SELECT)
-      .maybeSingle();
+    const { data, error } = await resolveCheckoutSessionRpc(parsedInput.data);
 
     if (error) {
       throw error;
@@ -2559,10 +2566,10 @@ export async function markMintedCheckoutSessionTerminal(input, log = defaultLogg
  * Mark a locally minted Checkout Session terminal by Stripe Session id only.
  *
  * Purpose: webhook delivery may be the only observer of a completed Checkout
- * Session, so it needs a service-role release path that does not derive
+ * Session, so it needs a service-role resolution path that does not derive
  * entitlement from the pending-session row or require an authenticated user.
  *
- * @param {{ sessionId: string, status: 'complete' | 'expired' }} input
+ * @param {{ sessionId: string, status: 'complete' | 'expired', subscriptionId?: string, subscriptionTerminal?: boolean }} input
  * @param {object} log
  * @returns {Promise<object | null>}
  */
@@ -2577,13 +2584,7 @@ export async function markMintedCheckoutSessionTerminalByStripeSessionId(
   }
 
   try {
-    const { data, error } = await supabaseAdmin
-      .from('billing_checkout_sessions')
-      .update({ status: parsedInput.data.status })
-      .eq('stripe_checkout_session_id', parsedInput.data.sessionId)
-      .eq('status', PENDING_CHECKOUT_SESSION_STATUSES.OPEN)
-      .select(BILLING_CHECKOUT_SESSION_SELECT)
-      .maybeSingle();
+    const { data, error } = await resolveCheckoutSessionRpc(parsedInput.data);
 
     if (error) {
       throw error;
@@ -2607,6 +2608,68 @@ export async function markMintedCheckoutSessionTerminalByStripeSessionId(
     );
     throw error;
   }
+}
+
+/**
+ * Resolve a provider-observed session under the same locks used by checkout claims.
+ * The optional subscription proof only releases completion after the DB recheck.
+ * @param {object} input Validated session ownership, status, and subscription proof.
+ * @returns {Promise<object>} Supabase RPC result; callers own logging/normalization.
+ */
+async function resolveCheckoutSessionRpc(input) {
+  return supabaseAdmin.rpc('resolve_billing_checkout_session', {
+    p_user_id: input.userId ?? null,
+    p_session_id: input.sessionId,
+    p_status: input.status,
+    p_subscription_id: input.subscriptionId ?? null,
+    p_subscription_terminal: input.subscriptionTerminal ?? false,
+  });
+}
+
+/**
+ * Recover one reserved attempt before a fresh checkout claim may be retried.
+ * Validates local and provider ownership, then reconciles completion or confirms
+ * expiration. A failure leaves the reservation intact; no subscription is canceled.
+ * @param {{userId: string, sessionId: string}} input Server-owned claim target.
+ * @param {object} log Request logger.
+ * @returns {Promise<boolean>} Whether provider-backed resolution released the attempt.
+ */
+export async function reconcilePendingCheckoutSession(input, log = defaultLogger) {
+  const localSession = await getMintedCheckoutSessionForUser(input, log);
+  if (!localSession) return false;
+  const billingStatus = await loadBillingStatusOrThrow(input.userId, supabaseAdmin, log);
+  const session = await getStripeClient().checkout.sessions.retrieve(input.sessionId);
+  assertStripeLivemode(session?.livemode, { operation: 'reconcilePendingCheckoutSession', log });
+  if (session?.id !== input.sessionId || session?.mode !== 'subscription'
+    || session?.client_reference_id !== input.userId
+    || !billingStatus.stripeCustomerId
+    || extractStripeCustomerId(session.customer) !== billingStatus.stripeCustomerId) {
+    throw createBillingError('Checkout ownership could not be confirmed', 'BILLING_OWNERSHIP_MISMATCH');
+  }
+  if (session.status === 'expired') {
+    const resolved = await markMintedCheckoutSessionTerminal({ ...input, status: 'expired' }, log);
+    return resolved?.status === 'expired' && Boolean(resolved.resolvedAt);
+  }
+  if (session.status !== 'complete') return false;
+  await markMintedCheckoutSessionTerminal({ ...input, status: 'complete' }, log);
+  const subscriptionId = typeof session.subscription === 'string'
+    ? session.subscription : session.subscription?.id;
+  if (!subscriptionId) return false;
+  const sync = await syncSubscriptionFromStripe(subscriptionId, {
+    mode: BILLING_SYNC_MODES.AUTHORITATIVE,
+    expectedUserId: input.userId,
+    expectedSubscriptionSnapshot: buildAuthoritativeSubscriptionSnapshot(billingStatus),
+    authoritativeSyncPurpose: BILLING_AUTHORITATIVE_SYNC_PURPOSES.CHECKOUT_COMPLETION,
+  }, log);
+  if (sync?.userId !== input.userId
+    || [BILLING_WRITE_OUTCOMES.CUSTOMER_NOT_FOUND, BILLING_WRITE_OUTCOMES.UNSUPPORTED_STATUS_IGNORED].includes(sync.outcome)) {
+    return false;
+  }
+  const resolved = await markMintedCheckoutSessionTerminal({
+    ...input, status: 'complete', subscriptionId,
+    subscriptionTerminal: CHECKOUT_START_ALLOWED_STATUSES.has(sync.subscription?.status),
+  }, log);
+  return Boolean(resolved?.resolvedAt);
 }
 
 /**

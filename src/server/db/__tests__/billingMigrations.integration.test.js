@@ -1113,6 +1113,11 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     }
 
     await ensureBillingMigrationsApplied();
+    // Always install the final forward boundary after historical setup, as one
+    // RPC transaction. The disposable-project gate above must pass first.
+    await execSql(readFileSync(join(process.cwd(), 'supabase', 'migrations',
+      '20261129000000_guard_checkout_claim_reconciliation.sql'), 'utf8'));
+    await reloadPostgrestSchema();
 
     clientA = await signInAsUser(createClient, serviceClient, USER_A_EMAIL);
     await signInAsUser(createClient, serviceClient, USER_B_EMAIL);
@@ -2974,7 +2979,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     expect(staleAfterClaim.data.status).toBe('failed');
   });
 
-  test('B37: claim_billing_checkout_session marks locally expired open rows expired', async () => {
+  test('B37: local expiry requires provider reconciliation before another claim', async () => {
     const checkoutUserId = await createTempUser('billing-checkout-expired-open');
     const checkoutSessionId = `cs_test_expired_${Date.now()}`;
 
@@ -2997,7 +3002,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
       p_plan: 'premium_monthly',
     });
     expect(claim.error).toBeNull();
-    expect(claim.data.action).toBe('claimed');
+    expect(claim.data.action).toBe('reconcile');
 
     const expiredAfterClaim = await serviceClient
       .from('billing_checkout_sessions')
@@ -3005,7 +3010,81 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
       .eq('id', expiredInsert.data.id)
       .single();
     expect(expiredAfterClaim.error).toBeNull();
-    expect(expiredAfterClaim.data.status).toBe('expired');
+    expect(expiredAfterClaim.data.status).toBe('open');
+    const resolved = await callServiceBillingRpc('resolve_billing_checkout_session', {
+      p_user_id: checkoutUserId, p_session_id: checkoutSessionId, p_status: 'expired',
+    });
+    expect(resolved.error).toBeNull();
+    expect(resolved.data.resolved_at).toBeTruthy();
+    const retry = await callServiceBillingRpc(BILLING_CHECKOUT_SESSION_CLAIM_FUNCTION, {
+      p_user_id: checkoutUserId, p_plan: 'premium_monthly',
+    });
+    expect(retry.error).toBeNull();
+    expect(retry.data.action).toBe('claimed');
+  });
+
+  test('completion stays reserved across concurrent claims until its subscription resolves', async () => {
+    const checkoutUserId = await createTempUser('billing-completed-reserved');
+    const sessionId = `cs_test_reserved_${Date.now()}`;
+    const inserted = await serviceClient.from('billing_checkout_sessions').insert({
+      user_id: checkoutUserId, plan: 'premium_monthly', status: 'complete',
+      stripe_checkout_session_id: sessionId,
+    });
+    expect(inserted.error).toBeNull();
+    const args = { p_user_id: checkoutUserId, p_plan: 'premium_monthly' };
+    const claims = await Promise.all([
+      callServiceBillingRpc(BILLING_CHECKOUT_SESSION_CLAIM_FUNCTION, args),
+      callServiceBillingRpc(BILLING_CHECKOUT_SESSION_CLAIM_FUNCTION, args),
+    ]);
+    for (const claim of claims) {
+      expect(claim.error).toBeNull();
+      expect(claim.data.action).toBe('reconcile');
+    }
+    const unresolved = await callServiceBillingRpc('resolve_billing_checkout_session', {
+      p_user_id: checkoutUserId, p_session_id: sessionId, p_status: 'complete',
+      p_subscription_id: 'sub_not_yet_local',
+    });
+    expect(unresolved.error).toBeNull();
+    expect(unresolved.data.resolved_at).toBeNull();
+    const resolved = await callServiceBillingRpc('resolve_billing_checkout_session', {
+      p_user_id: checkoutUserId, p_session_id: sessionId, p_status: 'complete',
+      p_subscription_id: 'sub_not_yet_local', p_subscription_terminal: true,
+    });
+    expect(resolved.error).toBeNull();
+    expect(resolved.data.resolved_at).toBeTruthy();
+    const retries = await Promise.all([
+      callServiceBillingRpc(BILLING_CHECKOUT_SESSION_CLAIM_FUNCTION, args),
+      callServiceBillingRpc(BILLING_CHECKOUT_SESSION_CLAIM_FUNCTION, args),
+    ]);
+    expect(retries.every(result => !result.error)).toBe(true);
+    expect(retries.map(result => result.data.action).sort()).toEqual(['claimed', 'creating']);
+  });
+
+  test.each(['active', 'incomplete', 'past_due', 'unpaid', 'paused'])(
+    'atomic claim blocks a stale eligible read after subscription becomes %s', async (status) => {
+      const checkoutUserId = await createTempUser(`billing-claim-${status}`);
+      const customerId = `cus_claim_${checkoutUserId.replace(/-/g, '')}`;
+      await ensureBillingCustomer(checkoutUserId, { stripe_customer_id: customerId });
+      const inserted = await serviceClient.from('billing_subscriptions').insert({
+        user_id: checkoutUserId, stripe_subscription_id: `sub_claim_${checkoutUserId.replace(/-/g, '')}`,
+        stripe_customer_id: customerId, status,
+      });
+      expect(inserted.error).toBeNull();
+      const claim = await callServiceBillingRpc(BILLING_CHECKOUT_SESSION_CLAIM_FUNCTION, {
+        p_user_id: checkoutUserId, p_plan: 'premium_monthly',
+      });
+      expect(claim.error).toBeNull();
+      expect(claim.data).toEqual({ action: 'ineligible', session: null });
+    }
+  );
+
+  test('checkout resolution RPC rejects unprivileged callers', async () => {
+    for (const client of [clientA, anonClient]) {
+      const result = await callBillingRpc(client, 'resolve_billing_checkout_session', {
+        p_user_id: userAId, p_session_id: 'cs_test_denied', p_status: 'expired',
+      });
+      expectPermissionError(result.error);
+    }
   });
 
   test('B38: claim_billing_checkout_session reuses a fresh open row', async () => {

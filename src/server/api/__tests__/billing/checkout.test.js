@@ -4,6 +4,7 @@ jest.mock('../../../middleware/withRateLimit.js', () => ({
 
 const mockCanStartCheckout = jest.fn();
 const mockClaimPendingCheckoutSession = jest.fn();
+const mockReconcilePendingCheckoutSession = jest.fn();
 const mockFailPendingCheckoutSession = jest.fn();
 const mockFinalizePendingCheckoutSession = jest.fn();
 const mockGetOrCreateStripeCustomer = jest.fn();
@@ -18,6 +19,7 @@ const mockCreateCheckoutSession = jest.fn();
 jest.mock('../../../lib/billingService.js', () => ({
   canStartCheckout: mockCanStartCheckout,
   claimPendingCheckoutSession: mockClaimPendingCheckoutSession,
+  reconcilePendingCheckoutSession: mockReconcilePendingCheckoutSession,
   failPendingCheckoutSession: mockFailPendingCheckoutSession,
   finalizePendingCheckoutSession: mockFinalizePendingCheckoutSession,
   getOrCreateStripeCustomer: mockGetOrCreateStripeCustomer,
@@ -27,6 +29,8 @@ jest.mock('../../../lib/billingService.js', () => ({
     CLAIMED: 'claimed',
     CREATING: 'creating',
     REUSED: 'reused',
+    RECONCILE: 'reconcile',
+    INELIGIBLE: 'ineligible',
   },
   waitForPendingCheckoutSessionOpen: mockWaitForPendingCheckoutSessionOpen,
 }));
@@ -243,6 +247,38 @@ describe('/api/billing/checkout handler', () => {
         error: 'VALIDATION_ERROR',
       })
     );
+  });
+
+  it('blocks a stale eligible snapshot when the atomic claim observes a subscription', async () => {
+    mockClaimPendingCheckoutSession.mockResolvedValueOnce({ outcome: 'ineligible', session: null });
+    const res = createMockRes();
+    await handler(createMockReq(), res);
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
+  });
+
+  it('keeps unresolved completion reserved and does not create another Stripe session', async () => {
+    mockClaimPendingCheckoutSession.mockResolvedValueOnce({
+      outcome: 'reconcile', session: { stripeCheckoutSessionId: 'cs_test_completed' },
+    });
+    mockReconcilePendingCheckoutSession.mockResolvedValueOnce(false);
+    const res = createMockRes();
+    await handler(createMockReq(), res);
+    expect(res.status).toHaveBeenCalledWith(503);
+    expect(mockClaimPendingCheckoutSession).toHaveBeenCalledTimes(1);
+    expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
+  });
+
+  it('re-enters the atomic claim after one successful recovery', async () => {
+    mockClaimPendingCheckoutSession
+      .mockResolvedValueOnce({ outcome: 'reconcile', session: { stripeCheckoutSessionId: 'cs_test_completed' } })
+      .mockResolvedValueOnce({ outcome: 'ineligible', session: null });
+    mockReconcilePendingCheckoutSession.mockResolvedValueOnce(true);
+    const res = createMockRes();
+    await handler(createMockReq(), res);
+    expect(res.status).toHaveBeenCalledWith(409);
+    expect(mockClaimPendingCheckoutSession).toHaveBeenCalledTimes(2);
+    expect(mockCreateCheckoutSession).not.toHaveBeenCalled();
   });
 
   it('rejects invalid checkout attempt nonces before billing reads', async () => {
