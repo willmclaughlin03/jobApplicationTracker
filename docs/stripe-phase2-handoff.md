@@ -1,5 +1,75 @@
 # Stripe Phase 2 Handoff
 
+## Checkout reconciliation cutover (2026-11-29)
+
+The checkout reconciliation follow-up changes the app/database contract. Use a
+coordinated cutover for `20261129000000_guard_checkout_claim_reconciliation.sql`
+and the compatible app in promotion PR #379. The old app rejects the new
+`reconcile` action; the new app selects `resolved_at` and calls the new terminal
+resolution RPC. Neither deployment order is safe while incompatible app instances
+continue to serve billing requests.
+
+1. Qualify the migration chain and billing integration suite against a disposable
+   database first. Confirm the intended target and migration history before the
+   deployment. If the first migration is already applied, do not assume editing
+   its repository file updates that database: reconcile the installed function
+   definition through a separately reviewed forward migration before proceeding.
+2. Pause incoming app/billing traffic, stop drain jobs and other billing workers,
+   and let in-flight requests finish. Keep webhook deliveries retryable (do not
+   acknowledge unprocessed events). Disabling new Checkout creation alone does
+   not stop checkout-status readers, webhooks, or existing workers.
+3. Apply the claim/column/resolver migration and commit it, then apply
+   `20261129000100_index_unresolved_checkout_sessions.sql` in its own transaction.
+   The ordinary index build is compatible with the transactional runner and
+   still blocks writers. Do not combine both files into one transaction or use
+   `CREATE INDEX CONCURRENTLY` inside the runner's transaction. The column change's
+   stronger lock must be released before the index scan starts.
+4. On that exact target, verify the nullable timestamp column and both service-only
+   RPCs before the new app receives traffic. Also verify the installed claim body
+   uses `clock_timestamp()` for open-session expiry and accepts unresolved rows,
+   and refresh/wait for the PostgREST schema cache. Run these read-only catalog
+   checks using the deployment's trusted database connection:
+
+   ```sql
+   SELECT data_type, is_nullable
+   FROM information_schema.columns
+   WHERE table_schema = 'public' AND table_name = 'billing_checkout_sessions'
+     AND column_name = 'resolved_at';
+   -- Require exactly: timestamp with time zone | YES
+
+   SELECT pg_get_functiondef('public.claim_billing_checkout_session(uuid,text)'::regprocedure);
+   SELECT pg_get_functiondef('public.resolve_billing_checkout_session(uuid,text,text,text,boolean)'::regprocedure);
+
+   SELECT role_name, routine,
+          has_function_privilege(role_name, routine, 'EXECUTE') AS can_execute
+   FROM (VALUES ('anon'), ('authenticated'), ('service_role')) AS roles(role_name)
+   CROSS JOIN (VALUES
+     ('public.claim_billing_checkout_session(uuid,text)'),
+     ('public.resolve_billing_checkout_session(uuid,text,text,text,boolean)')
+   ) AS routines(routine);
+   -- Require false for anon/authenticated and true for service_role.
+
+   SELECT indisvalid, indisready FROM pg_index
+   WHERE indexrelid = 'public.billing_checkout_sessions_unresolved_user_plan_idx'::regclass;
+   -- Require true | true.
+   ```
+
+5. Deploy all compatible app instances and workers while traffic stays paused.
+   Confirm checkout handles `reconcile`, session reads select `resolved_at`, and
+   the drain requires durable resolution. Smoke-test an authenticated session
+   read and a provider-backed reconciliation in the qualified environment, then
+   resume traffic and workers and observe webhook retries.
+
+If qualification or the column/RPC checks fail, keep traffic paused. Rolling back
+only the app is unsafe once the new claim RPC is enabled; a rollback must keep a
+compatible app/database pair under the same traffic pause. Existing unresolved
+reservations must be preserved.
+
+This repository change does not apply hosted migrations or certify a target
+database. Record target-specific column checks, SQL concurrency results, migration
+qualification, and deployment evidence before removing the cutover gate. This is
+pre-production; no current paid-user regression is being claimed.
+
 ## Scope
 
 Phase 2 covers the database layer only:

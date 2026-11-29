@@ -559,18 +559,32 @@ describe('billingService', () => {
       });
     });
 
-    it.each(['active', 'canceled', 'incomplete_expired', 'provider-failure'])(
-      'recovers completed checkout using the guarded subscription sync: %s', async status => {
+    /**
+     * Operator recovery must revisit complete rows that the open-only drain skips.
+     * Verify guarded sync, retained completion on failure, and durable resolution.
+     */
+    it.each([
+      { localStatus: 'open', status: 'active', resolved: true },
+      { localStatus: 'open', status: 'canceled', resolved: true },
+      { localStatus: 'open', status: 'incomplete_expired', resolved: true },
+      { localStatus: 'open', status: 'provider-failure', resolved: false },
+      { localStatus: 'complete', status: 'active', resolved: true },
+      { localStatus: 'complete', status: 'canceled', resolved: true },
+      { localStatus: 'complete', status: 'incomplete_expired', resolved: true },
+      { localStatus: 'complete', status: 'provider-failure', resolved: false },
+      { localStatus: 'complete', status: 'active', resolved: false },
+    ])(
+      'recovers $localStatus checkout with $status sync (resolved: $resolved)', async ({ localStatus, status, resolved }) => {
         const customer = { maybeSingle: { data: { user_id: userId, stripe_customer_id: 'cus_pending' }, error: null } };
         const completed = { ...openRow, status: 'complete', resolved_at: null };
         const client = useAdminClient(createSupabaseClient({
-          billing_checkout_sessions: { maybeSingle: { data: openRow, error: null } },
+          billing_checkout_sessions: { maybeSingle: { data: { ...openRow, status: localStatus, resolved_at: null }, error: null } },
           billing_customers: [customer, customer],
           billing_subscriptions: { maybeSingle: { data: null, error: null } },
           rpc: {
             resolve_billing_checkout_session: [
               { data: completed, error: null },
-              { data: { ...completed, resolved_at: '2030-01-01T00:00:00Z' }, error: null },
+              { data: { ...completed, resolved_at: resolved ? '2030-01-01T00:00:00Z' : null }, error: null },
             ],
             upsert_billing_subscription_authoritative: {
               data: { applied: true, reason: 'applied', subscription: {
@@ -597,13 +611,20 @@ describe('billingService', () => {
           await expect(result).rejects.toThrow('temporary provider failure');
           expect(client.rpcCallsByName.resolve_billing_checkout_session).toHaveLength(1);
         } else {
-          await expect(result).resolves.toBe(true);
+          await expect(result).resolves.toBe(resolved);
           expect(client.rpcCallsByName.upsert_billing_subscription_authoritative[0].args.payload)
             .toMatchObject({ _expected_subscription_exists: false, _authoritative_sync_purpose: 'checkout_completion' });
           expect(client.rpcCallsByName.resolve_billing_checkout_session[1].args).toMatchObject({
             p_subscription_id: 'sub_completed', p_subscription_terminal: status !== 'active',
           });
         }
+        expect(client.buildersByTable.billing_checkout_sessions[0].state.eqArgs).toEqual([
+          ['user_id', userId],
+          ['stripe_checkout_session_id', openRow.stripe_checkout_session_id],
+        ]);
+        expect(client.rpcCallsByName.resolve_billing_checkout_session.every(
+          ({ args }) => args.p_status === 'complete'
+        )).toBe(true);
       }
     );
 

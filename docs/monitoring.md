@@ -216,7 +216,8 @@ and rollback contacts remain unresolved until explicitly configured.
 1. **Query:** filter by `event == "billing_checkout_session_drain_failed"` and review `billing_checkout_session_drain_command_completed` command output from the operator run
 2. **Threshold:** alert when `failed > 0` in command output or when any drain failure log appears during an emergency halt
 3. **Notify:** high-urgency billing channel and support mailbox while Checkout is halted
-4. **Why:** provider failures or unconfirmed expirations intentionally leave local rows open. Operators must retry or investigate these rows instead of assuming all already-minted Checkout URLs are dead.
+4. **Why:** provider failures or unconfirmed expirations can leave local rows open; failed completion resolution can instead leave `status = 'complete'` with `resolved_at IS NULL`. The drain selects only `open` rows, so another drain pass does not recover those completed rows.
+5. **Recovery:** for `BILLING_CHECKOUT_DRAIN_RECONCILIATION_UNCONFIRMED`, inspect the affected local row. Retry the drain for rows still `open`; for unresolved `complete` rows, follow [Completed Checkout reservation recovery](stripe-next-phase-plan.md#completed-checkout-reservation-recovery). Keep Checkout halted, use the existing service-only reconciliation helper, and confirm durable `resolved_at` before closing the incident. Never relabel a completed payment as expired.
 
 ### Billing Payment Action Required
 
