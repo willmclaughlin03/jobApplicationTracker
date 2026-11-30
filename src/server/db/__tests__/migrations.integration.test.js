@@ -25,7 +25,7 @@
  *   A12 - daily_spend canonical global-date shape and exact-date cleanup
  */
 
-import { existsSync, readdirSync } from 'fs';
+import { existsSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 
 const SUPABASE_MIGRATIONS_DIR = join(process.cwd(), 'supabase', 'migrations');
@@ -53,6 +53,42 @@ const TEST_ANON_KEY = process.env[TEST_SUPABASE_ENV_NAMES.anonKey];
 
 const USER_A_EMAIL = process.env.SUPABASE_TEST_USER_A_EMAIL;
 const USER_B_EMAIL = process.env.SUPABASE_TEST_USER_B_EMAIL;
+
+/**
+ * Normalize only transport line endings and outer whitespace in a function body.
+ * The catalog comparison must still catch changes to SQL logic inside the body.
+ * @param {string} body reviewed file or pg_proc.prosrc text.
+ * @returns {string} comparable source without CRLF differences.
+ */
+function normalizeBillingFunctionBody(body) {
+  return body.replace(/\r\n/g, '\n').trim();
+}
+
+/**
+ * Load the four reviewed November bodies independently of the forward repair.
+ * This bounded extractor supports these two $$-quoted files, not arbitrary SQL;
+ * a missing or extra definition fails the test instead of weakening comparison.
+ * @returns {Map<string, string>} function names mapped to normalized bodies.
+ * Side effects: reads committed migration files only; never executes their SQL.
+ */
+function readReviewedBillingBodies() {
+  const bodies = new Map();
+  for (const filename of [
+    '20261127000000_fix_abandoned_checkout_free_access.sql',
+    '20261129000000_guard_checkout_claim_reconciliation.sql',
+  ]) {
+    const sql = readFileSync(join(SUPABASE_MIGRATIONS_DIR, filename), 'utf8');
+    const definitions = sql.matchAll(
+      /CREATE OR REPLACE FUNCTION\s+"?public"?\."?(\w+)"?[\s\S]*?\bAS\s+\$\$([\s\S]*?)\$\$/gi
+    );
+    for (const [, name, body] of definitions) {
+      expect(bodies.has(name)).toBe(false);
+      bodies.set(name, normalizeBillingFunctionBody(body));
+    }
+  }
+  expect(bodies.size).toBe(4);
+  return bodies;
+}
 
 const hasInfra = resolveDestructiveIntegrationEnvironment(process.env, {
   suiteName: 'Suite A',
@@ -196,6 +232,109 @@ describeOrSkip('Suite A — Migration + RLS integration', () => {
 
     expect(error).toBeNull();
     expect(data).toEqual(CANONICAL_MIGRATIONS.map(({ version }) => ({ version })));
+  });
+
+  // -------------------------------------------------------------------------
+  // A1b-A1c verify installed definitions and metadata, beyond ledger presence.
+  // These are catalog reads through the disposable project's restricted helper.
+  // -------------------------------------------------------------------------
+
+  /**
+   * Detect a ledger-complete target with stale bodies or weakened RPC permissions.
+   * Reads the four exact signatures; absent routines fail the row-count assertion.
+   */
+  test('A1b: installed billing bodies and effective security match the reviewed contract', async () => {
+    const reviewedBodies = readReviewedBillingBodies();
+    const { data, error } = await serviceClient.rpc('exec_sql', {
+      query: `
+        SELECT expected.signature, p.proname AS name, p.prosrc AS body,
+          pg_catalog.pg_get_userbyid(p.proowner) AS owner,
+          p.prosecdef AS security_definer, p.proconfig AS settings,
+          pg_catalog.has_function_privilege('anon', p.oid, 'EXECUTE') AS anon_execute,
+          pg_catalog.has_function_privilege('authenticated', p.oid, 'EXECUTE') AS authenticated_execute,
+          pg_catalog.has_function_privilege('service_role', p.oid, 'EXECUTE') AS service_execute,
+          EXISTS (
+            SELECT 1 FROM pg_catalog.aclexplode(
+              COALESCE(p.proacl, pg_catalog.acldefault('f', p.proowner))
+            ) AS acl WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+          ) AS public_execute
+        FROM (VALUES
+          ('public.claim_billing_checkout_session(uuid,text)'),
+          ('public.create_job_with_storage_quota(uuid,jsonb,text,integer,integer)'),
+          ('public.resolve_billing_checkout_session(uuid,text,text,text,boolean)'),
+          ('public.resolve_canonical_storage_status_for_user(uuid)')
+        ) AS expected(signature)
+        JOIN pg_catalog.pg_proc AS p ON p.oid = pg_catalog.to_regprocedure(expected.signature)
+        ORDER BY expected.signature
+      `,
+    });
+    expect(error).toBeNull();
+    expect(data).toHaveLength(4);
+    for (const row of data) {
+      expect(reviewedBodies.has(row.name)).toBe(true);
+      expect(normalizeBillingFunctionBody(row.body)).toBe(reviewedBodies.get(row.name));
+      expect(row).toEqual(expect.objectContaining({
+        owner: 'postgres',
+        security_definer: false,
+        settings: ['search_path=pg_catalog, public'],
+        anon_execute: false,
+        authenticated_execute: false,
+        service_execute: true,
+        public_execute: false,
+      }));
+    }
+  });
+
+  /**
+   * Reject a missing/wrong resolution column or a name-only index match.
+   * The final index must cover the reviewed keys, order and unresolved predicate.
+   */
+  test('A1c: checkout resolution column and partial index match the final contract', async () => {
+    const column = await serviceClient.rpc('exec_sql', {
+      query: `
+        SELECT pg_catalog.format_type(atttypid, atttypmod) AS type,
+          NOT attnotnull AS nullable, atthasdef AS has_default,
+          attgenerated AS generated, attidentity AS identity
+        FROM pg_catalog.pg_attribute
+        WHERE attrelid = pg_catalog.to_regclass('public.billing_checkout_sessions')
+          AND attname = 'resolved_at' AND NOT attisdropped
+      `,
+    });
+    expect(column.error).toBeNull();
+    expect(column.data).toEqual([{
+      type: 'timestamp with time zone', nullable: true,
+      has_default: false, generated: '', identity: '',
+    }]);
+
+    const index = await serviceClient.rpc('exec_sql', {
+      query: `
+        SELECT i.indrelid = pg_catalog.to_regclass('public.billing_checkout_sessions') AS correct_table,
+          am.amname AS method, i.indisunique AS is_unique, i.indisprimary AS is_primary,
+          i.indisvalid AS valid, i.indisready AS ready, i.indislive AS live,
+          i.indnkeyatts AS key_count, i.indnatts AS attribute_count,
+          i.indexprs IS NULL AS plain_columns, i.indoption::text AS sort_options,
+          ARRAY(
+            SELECT a.attname::text
+            FROM pg_catalog.unnest(i.indkey) WITH ORDINALITY AS key(attnum, position)
+            JOIN pg_catalog.pg_attribute AS a
+              ON a.attrelid = i.indrelid AND a.attnum = key.attnum
+            ORDER BY key.position
+          ) AS columns,
+          pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate
+        FROM pg_catalog.pg_index AS i
+        JOIN pg_catalog.pg_class AS c ON c.oid = i.indexrelid
+        JOIN pg_catalog.pg_am AS am ON am.oid = c.relam
+        WHERE i.indexrelid = pg_catalog.to_regclass('public.billing_checkout_sessions_unresolved_user_plan_idx')
+      `,
+    });
+    expect(index.error).toBeNull();
+    expect(index.data).toEqual([{
+      correct_table: true, method: 'btree', is_unique: false, is_primary: false,
+      valid: true, ready: true, live: true, key_count: 4, attribute_count: 4,
+      plain_columns: true, sort_options: '0 0 3 3',
+      columns: ['user_id', 'plan', 'created_at', 'id'],
+      predicate: "((status = ANY (ARRAY['complete'::text, 'expired'::text])) AND (resolved_at IS NULL))",
+    }]);
   });
 
   // -------------------------------------------------------------------------

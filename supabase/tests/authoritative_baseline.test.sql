@@ -29,7 +29,7 @@ SELECT is(
 );
 
 SELECT is((SELECT array_agg(column_name::text ORDER BY ordinal_position)::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'abuse_counters'), '{user_id,strike_type,count,window_start,disabled_at}', '3: abuse_counters columns match');
-SELECT is((SELECT array_agg(column_name::text ORDER BY ordinal_position)::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'billing_checkout_sessions'), '{id,user_id,plan,stripe_checkout_session_id,checkout_url,status,expires_at,created_at,updated_at}', '4: billing_checkout_sessions columns match');
+SELECT is((SELECT array_agg(column_name::text ORDER BY ordinal_position)::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'billing_checkout_sessions'), '{id,user_id,plan,stripe_checkout_session_id,checkout_url,status,expires_at,created_at,updated_at,resolved_at}', '4: billing_checkout_sessions columns match');
 SELECT is((SELECT array_agg(column_name::text ORDER BY ordinal_position)::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'billing_customers'), '{user_id,stripe_customer_id,created_at,updated_at,last_synced_stripe_email_fingerprint}', '5: billing_customers columns match');
 SELECT is((SELECT array_agg(column_name::text ORDER BY ordinal_position)::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'billing_subscriptions'), '{user_id,stripe_subscription_id,stripe_customer_id,price_id,status,current_period_end,cancel_at_period_end,last_stripe_event_created,status_changed_at,created_at,updated_at,snapshot_version}', '6: billing_subscriptions columns match');
 SELECT is((SELECT array_agg(column_name::text ORDER BY ordinal_position)::text FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'daily_spend'), '{date,total_cost_cents}', '7: daily_spend columns match');
@@ -75,7 +75,7 @@ SELECT is(
 
 SELECT is(
   (SELECT array_agg(indexname ORDER BY indexname)::text FROM pg_indexes WHERE schemaname = 'public'),
-  '{abuse_counters_pkey,billing_checkout_sessions_active_user_plan_idx,billing_checkout_sessions_pkey,billing_checkout_sessions_stripe_session_id_unique_idx,billing_checkout_sessions_user_session_idx,billing_customers_pkey,billing_customers_stripe_customer_id_unique_idx,billing_subscriptions_pkey,billing_subscriptions_stripe_subscription_id_key,daily_spend_pkey,jobs_active_count_idx,jobs_active_list_idx,jobs_active_lock_selection_idx,jobs_active_overflow_lock_selection_idx,jobs_locked_bulk_delete_idx,jobs_locked_count_idx,jobs_locked_restore_selection_idx,jobs_pkey,jobs_retained_list_idx,jobs_user_id_created_at_idx,jobs_user_retained_count_idx,stripe_event_receipts_pkey,stripe_event_receipts_processed_at_idx,tailor_cache_created_at_idx,tailor_cache_pkey,user_profiles_pkey}',
+  '{abuse_counters_pkey,billing_checkout_sessions_active_user_plan_idx,billing_checkout_sessions_pkey,billing_checkout_sessions_stripe_session_id_unique_idx,billing_checkout_sessions_unresolved_user_plan_idx,billing_checkout_sessions_user_session_idx,billing_customers_pkey,billing_customers_stripe_customer_id_unique_idx,billing_subscriptions_pkey,billing_subscriptions_stripe_subscription_id_key,daily_spend_pkey,jobs_active_count_idx,jobs_active_list_idx,jobs_active_lock_selection_idx,jobs_active_overflow_lock_selection_idx,jobs_locked_bulk_delete_idx,jobs_locked_count_idx,jobs_locked_restore_selection_idx,jobs_pkey,jobs_retained_list_idx,jobs_user_id_created_at_idx,jobs_user_retained_count_idx,stripe_event_receipts_pkey,stripe_event_receipts_processed_at_idx,tailor_cache_created_at_idx,tailor_cache_pkey,user_profiles_pkey}',
   '23: exact primary, unique, and secondary index inventory matches'
 );
 
@@ -88,7 +88,7 @@ SELECT is(
     WHERE n.nspname = 'public'
       AND NOT EXISTS (SELECT 1 FROM pg_constraint AS con WHERE con.conindid = i.indexrelid)
   ),
-  16::bigint,
+  17::bigint,
   '24: authoritative non-constraint index count is preserved'
 );
 

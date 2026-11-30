@@ -613,6 +613,62 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
   }
 
   /**
+   * Start a claim only after a separate SQL transaction visibly holds its lock.
+   * The fixed blocker SQL waits for a real waiter before changing the fixture;
+   * polling is bounded and all started requests settle before fixture cleanup.
+   * @param {string} userId disposable fixture owner, passed as an RPC parameter.
+   * @param {string} blockerSql fixed test SQL with a ten-second server deadline.
+   * @returns {Promise<object>} normalized claim response from the competing backend.
+   * Side effects: runs disposable-only SQL/RPC calls and short polling timers.
+   */
+  async function claimWhileBillingLockIsHeld(userId, blockerSql) {
+    let blockerFinished = false;
+    const blocker = execSql(blockerSql).then(
+      /** Record SQL completion without leaving a rejected request unhandled. */
+      () => { blockerFinished = true; return { ok: true }; },
+      /** Keep failure output independent of fixture identifiers or SQL payloads. */
+      () => { blockerFinished = true; return { ok: false }; }
+    );
+    let claim;
+    try {
+      const deadline = Date.now() + 10_000;
+      let ready = false;
+      while (Date.now() < deadline && !blockerFinished) {
+        const rows = await execSql(`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_stat_activity AS activity
+            JOIN pg_catalog.pg_locks AS held ON held.pid = activity.pid
+            WHERE activity.application_name = 'billing-compatibility-blocker'
+              AND held.locktype = 'advisory' AND held.granted
+              AND held.mode = 'ExclusiveLock' AND held.objsubid = 2
+          ) AS ready
+        `);
+        if (rows[0]?.ready === true) {
+          ready = true;
+          break;
+        }
+        await new Promise(
+          /** Delay the next catalog poll without retaining a background timer. */
+          (resolve) => setTimeout(resolve, 25)
+        );
+      }
+      if (!ready || blockerFinished) {
+        throw new Error('Billing compatibility blocker did not acquire its test lock');
+      }
+      claim = callServiceBillingRpc(BILLING_CHECKOUT_SESSION_CLAIM_FUNCTION, {
+        p_user_id: userId, p_plan: 'premium_monthly',
+      });
+      const [blockerResult, claimResult] = await Promise.all([blocker, claim]);
+      if (!blockerResult.ok) {
+        throw new Error('Billing compatibility blocker did not observe and release a competing claim');
+      }
+      return claimResult;
+    } finally {
+      await Promise.allSettled([blocker, claim]);
+    }
+  }
+
+  /**
    * Build a complete event-RPC subscription snapshot for ordering tests.
    *
    * Purpose: migration 027 rejects partial event snapshots, so concurrency
@@ -3067,6 +3123,126 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
       .select('status, resolved_at').eq('user_id', checkoutUserId).single();
     expect(session.error).toBeNull();
     expect(session.data).toEqual({ status: 'open', resolved_at: null });
+  });
+
+  /**
+   * Prove wall-clock expiry is evaluated after waiting on another transaction.
+   * The blocker changes expiry only after observing the claim's ungranted lock,
+   * then lets that time pass before committing. A transaction-start clock fails.
+   */
+  test('claim reconciles expiry while waiting on another billing transaction', async () => {
+    const checkoutUserId = await createTempUser('billing-blocked-expiry');
+    const inserted = await serviceClient.from('billing_checkout_sessions').insert({
+      user_id: checkoutUserId, plan: 'premium_monthly', status: 'open',
+      stripe_checkout_session_id: 'cs_test_compatibility_blocked_expiry',
+      checkout_url: 'https://checkout.stripe.test/compatibility-blocked-expiry',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(inserted.error).toBeNull();
+
+    const claim = await claimWhileBillingLockIsHeld(checkoutUserId, `
+      DO $test$
+      DECLARE
+        fixture_user uuid;
+        deadline timestamptz := pg_catalog.clock_timestamp() + interval '10 seconds';
+      BEGIN
+        PERFORM pg_catalog.set_config('application_name', 'billing-compatibility-blocker', true);
+        PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
+        SELECT user_id INTO STRICT fixture_user FROM public.billing_checkout_sessions
+        WHERE stripe_checkout_session_id = 'cs_test_compatibility_blocked_expiry';
+        PERFORM pg_catalog.pg_advisory_xact_lock(
+          pg_catalog.hashtext(fixture_user::text), pg_catalog.hashtext('billing_storage_transition')
+        );
+        LOOP
+          EXIT WHEN EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks AS held
+            JOIN pg_catalog.pg_locks AS waiting
+              ON waiting.locktype = held.locktype AND waiting.database = held.database
+              AND waiting.classid = held.classid AND waiting.objid = held.objid
+              AND waiting.objsubid = held.objsubid
+            WHERE held.pid = pg_catalog.pg_backend_pid()
+              AND held.locktype = 'advisory' AND held.granted
+              AND waiting.pid <> held.pid AND NOT waiting.granted
+          );
+          IF pg_catalog.clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'No competing claim waited for the expiry test lock';
+          END IF;
+          PERFORM pg_catalog.pg_sleep(0.025);
+        END LOOP;
+        UPDATE public.billing_checkout_sessions
+        SET expires_at = pg_catalog.clock_timestamp() + interval '100 milliseconds'
+        WHERE stripe_checkout_session_id = 'cs_test_compatibility_blocked_expiry';
+        PERFORM pg_catalog.pg_sleep(0.2);
+      END;
+      $test$;
+    `);
+    expect(claim.error).toBeNull();
+    expect(claim.data.action).toBe('reconcile');
+    const session = await serviceClient.from('billing_checkout_sessions')
+      .select('status, resolved_at').eq('user_id', checkoutUserId).single();
+    expect(session.error).toBeNull();
+    expect(session.data).toEqual({ status: 'open', resolved_at: null });
+  });
+
+  /**
+   * Recheck eligibility after a writer commits while the claim is lock-blocked.
+   * The caller first observes canceled; the blocker changes it to active only
+   * after seeing the competing claim wait, which must return without reserving.
+   */
+  test('claim rechecks eligibility after a competing subscription writer commits', async () => {
+    const checkoutUserId = await createTempUser('billing-blocked-eligibility');
+    await ensureBillingCustomer(checkoutUserId, {
+      stripe_customer_id: 'cus_compatibility_blocked_eligibility',
+    });
+    const inserted = await serviceClient.from('billing_subscriptions').insert({
+      user_id: checkoutUserId,
+      stripe_customer_id: 'cus_compatibility_blocked_eligibility',
+      stripe_subscription_id: 'sub_compatibility_blocked_eligibility',
+      status: 'canceled',
+    }).select('status').single();
+    expect(inserted.error).toBeNull();
+    expect(inserted.data.status).toBe('canceled');
+
+    const claim = await claimWhileBillingLockIsHeld(checkoutUserId, `
+      DO $test$
+      DECLARE
+        fixture_user uuid;
+        deadline timestamptz := pg_catalog.clock_timestamp() + interval '10 seconds';
+      BEGIN
+        PERFORM pg_catalog.set_config('application_name', 'billing-compatibility-blocker', true);
+        PERFORM pg_catalog.set_config('lock_timeout', '5s', true);
+        SELECT user_id INTO STRICT fixture_user FROM public.billing_subscriptions
+        WHERE stripe_subscription_id = 'sub_compatibility_blocked_eligibility';
+        PERFORM pg_catalog.pg_advisory_xact_lock(
+          pg_catalog.hashtext(fixture_user::text), pg_catalog.hashtext('billing_storage_transition')
+        );
+        LOOP
+          EXIT WHEN EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks AS held
+            JOIN pg_catalog.pg_locks AS waiting
+              ON waiting.locktype = held.locktype AND waiting.database = held.database
+              AND waiting.classid = held.classid AND waiting.objid = held.objid
+              AND waiting.objsubid = held.objsubid
+            WHERE held.pid = pg_catalog.pg_backend_pid()
+              AND held.locktype = 'advisory' AND held.granted
+              AND waiting.pid <> held.pid AND NOT waiting.granted
+          );
+          IF pg_catalog.clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'No competing claim waited for the eligibility test lock';
+          END IF;
+          PERFORM pg_catalog.pg_sleep(0.025);
+        END LOOP;
+        UPDATE public.billing_subscriptions SET status = 'active'
+        WHERE stripe_subscription_id = 'sub_compatibility_blocked_eligibility';
+      END;
+      $test$;
+    `);
+    expect(claim.error).toBeNull();
+    expect(claim.data).toEqual({ action: 'ineligible', session: null });
+    const reservations = await serviceClient.from('billing_checkout_sessions')
+      .select('id').eq('user_id', checkoutUserId);
+    expect(reservations.error).toBeNull();
+    expect(reservations.data).toEqual([]);
   });
 
   test('completion stays reserved across concurrent claims until its subscription resolves', async () => {
