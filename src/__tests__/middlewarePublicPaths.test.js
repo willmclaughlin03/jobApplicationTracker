@@ -117,6 +117,9 @@ describe('middleware route policy', () => {
   });
 
   it('classifies exact public pages without widening segment boundaries', () => {
+    expect(classifyRoutePolicy('/')).toBe(ROUTE_POLICY.PUBLIC);
+    expect(isPublicPath('/')).toBe(true);
+    expect(isPublicPath('//')).toBe(false);
     expect(classifyRoutePolicy('/login')).toBe(ROUTE_POLICY.PUBLIC);
     expect(classifyRoutePolicy('/auth/callback')).toBe(ROUTE_POLICY.PUBLIC);
     ERROR_STATUS_CODES.forEach((statusCode) => {
@@ -129,8 +132,7 @@ describe('middleware route policy', () => {
     expect(isPublicPath('/403/details')).toBe(false);
   });
 
-  it('classifies only the dashboard and exact protected namespaces as protected', () => {
-    expect(classifyRoutePolicy('/')).toBe(ROUTE_POLICY.PROTECTED);
+  it('classifies only exact protected namespaces as protected', () => {
     expect(classifyRoutePolicy('/admin')).toBe(ROUTE_POLICY.PROTECTED);
     expect(classifyRoutePolicy('/admin/users')).toBe(ROUTE_POLICY.PROTECTED);
     expect(classifyRoutePolicy('/billing')).toBe(ROUTE_POLICY.PROTECTED);
@@ -140,6 +142,7 @@ describe('middleware route policy', () => {
   });
 
   it.each([
+    '/',
     '/login',
     '/auth/callback',
     '/403',
@@ -181,7 +184,7 @@ describe('middleware route policy', () => {
     expect(response.cookies.set).not.toHaveBeenCalled();
   });
 
-  it.each(['/', '/admin', '/admin/users', '/billing', '/billing/example'])(
+  it.each(['/admin', '/admin/users', '/billing', '/billing/example'])(
     'invokes Supabase only for protected path %s',
     async (pathname) => {
       await middleware(createMockRequest(pathname));
@@ -192,7 +195,7 @@ describe('middleware route policy', () => {
   );
 
   it('returns an authenticated protected response with private no-store', async () => {
-    const response = await middleware(createMockRequest('/'));
+    const response = await middleware(createMockRequest('/billing'));
 
     expect(response.kind).toBe('next');
     expect(response.headers.get('Cache-Control')).toBe('private, no-store');
@@ -247,7 +250,7 @@ describe('middleware route policy', () => {
       ]);
       return { data: { user: { id: 'user-123' } } };
     });
-    const req = createMockRequest('/');
+    const req = createMockRequest('/billing');
 
     const response = await middleware(req);
 
@@ -414,7 +417,7 @@ describe('middleware runtime candidate', () => {
   });
 
   /** Even valid probe credentials cannot bypass a protected route or disclose there. */
-  it.each(['/admin', '/billing', '/'])('preserves protected auth at %s', async (pathname) => {
+  it.each(['/admin', '/billing'])('preserves protected auth at %s', async (pathname) => {
     const response = await middleware(diagnosticRequest(pathname));
     expect(response.kind).toBe('redirect');
     expect(response.destination.pathname).toBe('/login');
@@ -424,7 +427,7 @@ describe('middleware runtime candidate', () => {
   });
 
   /** Public/unmatched paths and wrong-method login retain their existing continuation. */
-  it.each(['/login/', '/auth/callback', '/404', '/route-that-does-not-exist'])(
+  it.each(['/', '/login/', '/auth/callback', '/404', '/route-that-does-not-exist'])(
     'emits no observation for another public/unmatched path %s', async (pathname) => {
       const response = await middleware(diagnosticRequest(pathname));
       expect(response.kind).toBe('next');

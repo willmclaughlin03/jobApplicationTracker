@@ -29,9 +29,10 @@ let root;
 /**
  * Render the public shell into a disposable jsdom root.
  *
+ * @param {object} props - Optional layout and header overrides for the shell.
  * @returns {HTMLElement} Mounted shell container.
  */
-function renderShell() {
+function renderShell(props = {}) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
@@ -43,6 +44,7 @@ function renderShell() {
         {
           contentClassName: 'test-content-class',
           contentTestId: 'test-public-content',
+          ...props,
         },
         React.createElement('h1', null, 'Public content'),
       ),
@@ -76,6 +78,20 @@ describe('PublicPageShell', () => {
   });
 
   afterEach(cleanup);
+
+  it('allows a wide homepage with navigation without the centered login layout', () => {
+    const element = renderShell({ layout: 'home', headerActions: React.createElement('nav', null, 'Features') });
+    expect(element.querySelector('.home-page-root')).toBeTruthy();
+    expect(element.querySelector('#home-content')).toBeTruthy();
+    expect(element.querySelector('header nav').textContent).toBe('Features');
+    expect(element.querySelector('main').classList.contains('max-w-lg')).toBe(false);
+  });
+
+  it('preserves the wider billing layout', () => {
+    const element = renderShell({ layout: 'billing' });
+    expect(element.querySelector('main').classList.contains('max-w-4xl')).toBe(true);
+    expect(element.querySelector('.home-page-root')).toBeNull();
+  });
 
   it('renders the approved brand, centered rail, and hidden dotted wave', () => {
     const element = renderShell();

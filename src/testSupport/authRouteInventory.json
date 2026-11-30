@@ -157,7 +157,7 @@
   {
     "file": "index.js",
     "route": "/",
-    "policy": "protected-page"
+    "policy": "public-page"
   },
   {
     "file": "login.js",

@@ -22,6 +22,7 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const mockRouter = {
   push: jest.fn(),
   replace: jest.fn(),
+  reload: jest.fn(),
 };
 const mockUseAuth = jest.fn();
 const mockUseJobs = jest.fn();
@@ -495,7 +496,17 @@ describe('Dashboard billing entry integration', () => {
     jest.useRealTimers();
   });
 
-  it('keeps the dashboard shell and font variable while authentication loads', () => {
+  it('keeps the session-dependent entry response private without serializing user data', async () => {
+    const res = { setHeader: jest.fn() };
+    const result = await require('../../pages/index.js').getServerSideProps({ res });
+    expect(result).toEqual({ props: {} });
+    expect(res.setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
+    expect(res.setHeader).toHaveBeenCalledWith('CDN-Cache-Control', 'no-store');
+    expect(res.setHeader).toHaveBeenCalledWith('Vercel-CDN-Cache-Control', 'no-store');
+    expect(mockUseJobs).not.toHaveBeenCalled();
+  });
+
+  it('shows a neutral branded status without mounting private hooks while authentication loads', () => {
     mockUseAuth.mockReturnValue({
       user: null,
       loading: true,
@@ -504,11 +515,154 @@ describe('Dashboard billing entry integration', () => {
 
     const element = renderDashboard();
 
-    expectDashboardShell(element);
-    expect(
-      element.querySelector('.dashboard-root [data-testid=dashboard-skeleton-marker]')
-    ).toBeTruthy();
-    expect(element.querySelectorAll('.dashboard-root')).toHaveLength(1);
+    expect(element.querySelector('.public-page-root')).toBeTruthy();
+    expect(element.querySelector('[role=status]').textContent).toContain('Opening TrackTheApp');
+    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
+  });
+
+  it('shows the homepage to anonymous visitors without redirecting or mounting private hooks', () => {
+    mockUseAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      authStatus: 'anonymous',
+      canPerformUserWork: false,
+      signOut: mockSignOut,
+    });
+
+    const element = renderDashboard();
+    act(() => root.render(React.createElement(Dashboard)));
+
+    expect(mockRouter.push).not.toHaveBeenCalled();
+    expect(mockRouter.replace).not.toHaveBeenCalled();
+    expect(element.querySelector('#home-heading').textContent).toBe('Your job search,organized.');
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
+  });
+
+  it('supports the current provider user/loading contract for signed-out visitors', () => {
+    mockUseAuth.mockReturnValue({ user: null, loading: false, signOut: mockSignOut });
+    const element = renderDashboard();
+    expect(element.querySelector('#home-heading')).toBeTruthy();
+    expect(mockUseJobs).not.toHaveBeenCalled();
+  });
+
+  it('opens the existing dashboard directly for an authenticated visitor', () => {
+    const element = renderDashboard();
+    expect(element.querySelector('#applications-heading')).toBeTruthy();
+    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(mockRouter.push).not.toHaveBeenCalled();
+    expect(mockUseJobs).toHaveBeenCalledWith('user-123', null, '', null, null, new Set());
+  });
+
+  it.each(['unavailable', 'logout_unconfirmed', 'terminal_unauthenticated', 'unknown'])(
+    'does not mount private work from a retained user in the %s state', (authStatus) => {
+      mockUseAuth.mockReturnValue({
+        user: { id: 'user-123' }, loading: false, authStatus, canPerformUserWork: false,
+      });
+      const element = renderDashboard();
+      expect(element.querySelector('[role=alert]')).toBeTruthy();
+      expect(element.querySelector('#home-heading')).toBeNull();
+      expect(mockUseJobs).not.toHaveBeenCalled();
+      expect(mockUseJobFormModal).not.toHaveBeenCalled();
+      expect(mockRouter.push).not.toHaveBeenCalled();
+    }
+  );
+
+  it('discards the old workspace when the current account changes', () => {
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    const element = renderDashboard();
+    click(findButtonByText(element, 'Add Application'));
+    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+
+    mockUseAuth.mockReturnValue({ user: { id: 'another-user' }, loading: false, signOut: mockSignOut });
+    act(() => root.render(React.createElement(Dashboard)));
+
+    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+    expect(mockUseJobs).toHaveBeenLastCalledWith('another-user', null, '', null, null, new Set());
+  });
+
+  it('unmounts the dashboard and its media listener when the session becomes anonymous', () => {
+    const element = renderDashboard();
+    expect(mockWideMediaListeners.size).toBe(1);
+    mockUseAuth.mockReturnValue({ user: null, loading: false, authStatus: 'anonymous' });
+    mockUseJobs.mockClear();
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('#home-heading')).toBeTruthy();
+    expect(element.querySelector('#applications-heading')).toBeNull();
+    expect(mockWideMediaListeners.size).toBe(0);
+    expect(mockUseJobs).not.toHaveBeenCalled();
+  });
+
+  it('locks unavailable auth without redirecting to login or exposing private jobs', () => {
+    mockUseAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      authStatus: 'unavailable',
+      canPerformUserWork: false,
+      signOut: mockSignOut,
+    });
+
+    const element = renderDashboard();
+
+    expect(mockRouter.replace).not.toHaveBeenCalledWith('/login');
+    expect(mockRouter.push).not.toHaveBeenCalledWith('/login');
+    expect(element.querySelector('#applications-heading')).toBeNull();
+    click(findButtonByText(element, 'Reload page'));
+    expect(mockRouter.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not start private data hooks while session authority is unavailable', () => {
+    mockUseAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      authStatus: 'unavailable',
+      canPerformUserWork: false,
+      signOut: mockSignOut,
+    });
+
+    renderDashboard();
+
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
+  });
+
+  it('does not automatically replay an active draft after unavailable auth recovers', () => {
+    let authState = {
+      user: { id: 'user-123', email: null },
+      loading: false,
+      authStatus: 'authenticated',
+      canPerformUserWork: true,
+      signOut: mockSignOut,
+    };
+    mockUseAuth.mockImplementation(() => authState);
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    const element = renderDashboard();
+
+    click(findButtonByText(element, 'Add Application'));
+    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+
+    authState = {
+      user: null,
+      loading: false,
+      authStatus: 'unavailable',
+      canPerformUserWork: false,
+      signOut: mockSignOut,
+    };
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+
+    authState = {
+      user: { id: 'user-123', email: null },
+      loading: false,
+      authStatus: 'authenticated',
+      canPerformUserWork: true,
+      signOut: mockSignOut,
+    };
+    act(() => root.render(React.createElement(Dashboard)));
+
+    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
   });
 
   it('renders Dismiss as a non-submitting button and clears the current error', () => {
