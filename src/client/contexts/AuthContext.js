@@ -17,6 +17,7 @@
  * - CSRF token primed on mount whenever a session is detected
  */
 import { createContext, useContext, useState, useEffect, useRef } from 'react';
+import { z } from 'zod';
 import { supabaseBrowser } from '../lib/supabaseBrowser.js';
 
 const AuthContext = createContext(undefined);
@@ -24,24 +25,42 @@ const AuthContext = createContext(undefined);
 /** Minimum ms between /api/auth/session re-fetches on tab focus */
 const SESSION_REFETCH_THROTTLE_MS = 30_000;
 
+// Only a successful session envelope can confirm a user or an anonymous session.
+const sessionResponseSchema = z.object({
+  data: z.object({
+    user: z.object({ id: z.string().min(1) }).passthrough().nullable(),
+  }),
+  error: z.null(),
+});
+
 /**
  * Fetches the current user from the server session endpoint.
- * Returns the user object or null.
+ * HTTP, network, and malformed-response failures cannot confirm an anonymous session.
+ * @returns {Promise<{user: object|null, authStatus: string}>} Resolved identity or unavailable state.
  */
 async function fetchSessionUser() {
   try {
     const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
-    const result = await res.json();
-    return result.data?.user ?? null;
+    if (!res.ok) throw new Error('Session lookup unavailable');
+    const { data: { user } } = sessionResponseSchema.parse(await res.json());
+    return { user, authStatus: user ? 'authenticated' : 'anonymous' };
   } catch {
-    return null;
+    return { user: null, authStatus: 'unavailable' };
   }
 }
 
+/**
+ * Provide server-confirmed session state to children, retaining identity during outages.
+ * Home uses authStatus to pause private work until a later session lookup succeeds.
+ * @param {{children: React.ReactNode}} props - App subtree consuming authentication.
+ * @returns {React.ReactElement} Context provider with identity, availability, and auth actions.
+ */
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [authStatus, setAuthStatus] = useState('loading');
   const lastSessionCheckRef = useRef(0);
+  const sessionGenerationRef = useRef(0);
 
   useEffect(() => {
     // One-time cleanup: remove stale sb-* keys left in localStorage from the
@@ -53,8 +72,11 @@ export function AuthProvider({ children }) {
     }
 
     // Check active session on mount via server endpoint
-    fetchSessionUser().then(sessionUser => {
-      setUser(sessionUser);
+    const initialSessionGeneration = sessionGenerationRef.current;
+    fetchSessionUser().then(({ user: sessionUser, authStatus: sessionStatus }) => {
+      if (initialSessionGeneration !== sessionGenerationRef.current) return;
+      if (sessionStatus !== 'unavailable') setUser(sessionUser);
+      setAuthStatus(sessionStatus);
       setLoading(false);
       lastSessionCheckRef.current = Date.now();
       // Prime the CSRF cookie so state-changing requests work immediately
@@ -63,15 +85,20 @@ export function AuthProvider({ children }) {
       }
     });
 
-    // Re-check session when tab regains focus (throttled to 30s)
-    // This handles: sign-out in another tab, token expiry, session refresh
+    /**
+     * Recheck visible tabs at most every 30s for sign-out, expiry, or recovery.
+     * Failed checks retain the last identity while authStatus pauses Home's workspace.
+     */
     function handleVisibilityChange() {
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - lastSessionCheckRef.current < SESSION_REFETCH_THROTTLE_MS) return;
 
       lastSessionCheckRef.current = Date.now();
-      fetchSessionUser().then(sessionUser => {
-        setUser(sessionUser);
+      const sessionGeneration = sessionGenerationRef.current;
+      fetchSessionUser().then(({ user: sessionUser, authStatus: sessionStatus }) => {
+        if (sessionGeneration !== sessionGenerationRef.current) return;
+        if (sessionStatus !== 'unavailable') setUser(sessionUser);
+        setAuthStatus(sessionStatus);
         if (sessionUser) {
           fetch('/api/auth/csrf', { credentials: 'same-origin' }).catch(() => {});
         }
@@ -141,8 +168,12 @@ export function AuthProvider({ children }) {
       // Network error — proceed to clear client state anyway
     }
 
-    // Clear client-side state — server already cleared the httpOnly cookies
+    // Invalidate every lookup started before sign-out settled, including during its request.
+    sessionGenerationRef.current += 1;
+    // Clear client state and finish loading even when the initial lookup is still pending.
     setUser(null);
+    setAuthStatus('anonymous');
+    setLoading(false);
     lastSessionCheckRef.current = Date.now();
     return { error: null };
   };
@@ -150,6 +181,8 @@ export function AuthProvider({ children }) {
   const value = {
     user,
     loading,
+    authStatus,
+    canPerformUserWork: authStatus === 'authenticated' && Boolean(user?.id),
     signInWithOAuth,
     signOut,
   };
@@ -167,7 +200,7 @@ export function AuthProvider({ children }) {
  * Purpose: Provides type-safe access to auth state and methods
  * Throws: Error if used outside AuthProvider
  *
- * @returns {Object} Auth context value (user, loading, signInWithOAuth, signOut)
+ * @returns {Object} Identity, loading/authStatus, canPerformUserWork, and sign-in/out actions.
  */
 export function useAuth() {
   const context = useContext(AuthContext);

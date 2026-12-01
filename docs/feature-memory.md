@@ -14,6 +14,12 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-11-30` - `Sign-out session lookup invalidation`: Guard initial and focus lookup completions with a generation counter advanced when sign-out settles. Preserve anonymous state, finish pending initial loading, and allow fresh post-sign-out lookups. Add eight request-ordering regressions; all 74 provider and Home tests, targeted ESLint, and whitespace checks pass.
+
+- `2026-11-30` - `Homepage session availability`: Expose explicit session status and private-work eligibility from AuthProvider. Initial lookup failures show the paused workspace; focus failures retain the last user while pausing private work. Add provider and Home integration coverage for anonymous sessions, lookup failures, reload, and recovery without reopening an old form. All 66 focused tests, targeted ESLint, and whitespace checks pass.
+
+- `2026-11-30` - `Dashboard-themed public homepage`: Added an emerald homepage with a fictional tracker preview, feature sections, accessible navigation, and Google sign-in entry links. Signed-out visitors now see the homepage at `/`; authenticated visitors enter the existing dashboard. Reused the shared local-font shell and preserved staging's request-time private cache policy. Added entry-state, private-hook isolation, account-change, link, preview, and shared-layout coverage.
+
 - `2026-11-29` - `Checkout resolver catalog expectations`: Add the checkout terminal resolver's exact signature to the sorted authoritative catalog inventory and expect 15 public functions in both the security/search-path and service-role execution checks. Static signature, ordering, count, migration-permission, and whitespace validation pass. The 72-assertion plan and anonymous/authenticated execution expectations are unchanged; live pgTAP remains unverified because the local database tooling is unavailable.
 
 - `2026-11-29` - `Completed Checkout operator recovery`: Link monitoring and the emergency drain runbook to a service-only recovery procedure for completed rows with unresolved reservations. Reuse the existing ownership-checked, snapshot-guarded helper while Checkout remains halted; require a fresh durable-resolution check and preserve completion on failure. Add five regression cases for already-complete rows. All 198 focused tests, repository ESLint, recovery-snippet syntax, runbook links, and whitespace checks pass; hosted Stripe/database recovery remains unexercised.
