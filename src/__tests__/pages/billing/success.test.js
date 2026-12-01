@@ -268,6 +268,114 @@ describe('BillingSuccessPage', () => {
     expect(mockRouter.push).not.toHaveBeenCalled();
   });
 
+  /** Auth recovery preserves Retry-After, including repeated outages during the wait. */
+  it('waits for the remaining cooldown before resuming polling after auth recovery', async () => {
+    const user = { id: 'user-123' };
+    const authenticated = { user, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    const unavailable = { ...authenticated, authStatus: 'unavailable', canPerformUserWork: false };
+    let resolveRecoveryPoll;
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockResolvedValueOnce({
+        data: { error: 'RATE_LIMIT_EXCEEDED' },
+        meta: { status: 429, retryAfterSeconds: 5 },
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveRecoveryPoll = resolve; }));
+    const el = await renderBillingSuccessPage();
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 5s');
+
+    mockUseAuth.mockReturnValue(unavailable);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await advanceTimersAndFlush(1000);
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 4s');
+    expect(el.querySelector('button').disabled).toBe(true);
+    await act(async () => el.querySelector('button').click());
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 3s');
+
+    mockUseAuth.mockReturnValue(unavailable);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await advanceTimersAndFlush(1000);
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 2s');
+    await advanceTimersAndFlush(1999);
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+    await advanceTimersAndFlush(1);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(el.querySelector('button').disabled).toBe(true);
+    await act(async () => el.querySelector('button').click());
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    await act(async () => resolveRecoveryPoll({ data: { data: { state: 'active' } } }));
+    expect(el.textContent).toContain('Premium access is active');
+    await advanceTimersAndFlush(60000);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+  });
+
+  /** Expiry while auth is unavailable permits one request only after successful recovery. */
+  it('resumes immediately when auth recovers after the cooldown expires', async () => {
+    const user = { id: 'user-123' };
+    const authenticated = { user, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockResolvedValueOnce({
+        data: { error: 'RATE_LIMIT_EXCEEDED' },
+        meta: { status: 429, retryAfterSeconds: 5 },
+      })
+      .mockResolvedValueOnce({ data: { data: { state: 'active' } } });
+    const el = await renderBillingSuccessPage();
+    mockUseAuth.mockReturnValue({ ...authenticated, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await advanceTimersAndFlush(6000);
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(el.textContent).toContain('Premium access is active');
+  });
+
+  /** Leaving the page cancels a recovery request waiting for the existing cooldown. */
+  it('cancels deferred cooldown recovery when the page unmounts', async () => {
+    const user = { id: 'user-123' };
+    const authenticated = { user, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost.mockResolvedValue({
+      data: { error: 'RATE_LIMIT_EXCEEDED' },
+      meta: { status: 429, retryAfterSeconds: 5 },
+    });
+    await renderBillingSuccessPage();
+    mockUseAuth.mockReturnValue({ ...authenticated, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    cleanup();
+    await advanceTimersAndFlush(6000);
+
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+  });
+
+  /** A normal rate-limit response remains a manual retry after its countdown expires. */
+  it('does not add automatic retries when the cooldown expires without auth recovery', async () => {
+    mockApiPost.mockResolvedValue({
+      data: { error: 'RATE_LIMIT_EXCEEDED' },
+      meta: { status: 429, retryAfterSeconds: 2 },
+    });
+    const el = await renderBillingSuccessPage();
+    await advanceTimersAndFlush(1000);
+    await advanceTimersAndFlush(1000);
+
+    expect(el.querySelector('button').textContent).toBe('Refresh status');
+    expect(el.querySelector('button').disabled).toBe(false);
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+  });
+
   /** Late requests from the paused run cannot replace the recovery UI or add retries. */
   it('ignores an in-flight poll that completes after session authority becomes unavailable', async () => {
     const user = { id: 'user-123' };
