@@ -432,7 +432,16 @@ BEGIN
           SELECT 1 FROM pg_catalog.aclexplode(
             COALESCE(proacl, pg_catalog.acldefault('f', proowner))
           ) AS acl
-          WHERE acl.grantee = 0 AND acl.privilege_type = 'EXECUTE'
+          WHERE acl.privilege_type = 'EXECUTE'
+            AND acl.grantee NOT IN (proowner, 'service_role'::pg_catalog.regrole::oid)
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM pg_catalog.pg_roles AS role
+          -- Superusers bypass ACLs intrinsically; reject all other inherited
+          -- execution paths, including membership in an otherwise allowed role.
+          WHERE NOT role.rolsuper
+            AND role.oid NOT IN (proowner, 'service_role'::pg_catalog.regrole::oid)
+            AND pg_catalog.has_function_privilege(role.oid, routine, 'EXECUTE')
         )
     ) THEN
       RAISE EXCEPTION 'Billing compatibility repair failed its RPC security postcondition'
