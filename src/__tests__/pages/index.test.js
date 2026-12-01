@@ -29,6 +29,11 @@ const mockUseJobs = jest.fn();
 const mockUseJobFormModal = jest.fn();
 const mockSignOut = jest.fn();
 const mockToggleAddForm = jest.fn();
+const originalFetch = global.fetch;
+
+jest.mock('../../client/lib/supabaseBrowser.js', () => ({
+  supabaseBrowser: { auth: { signInWithOAuth: jest.fn() } },
+}));
 
 let mockLatestUpgradeModalProps = null;
 let mockLatestSidebarProps = null;
@@ -362,17 +367,18 @@ function setWideLayout(isWide) {
 }
 
 /**
- * Render the authenticated Dashboard with the current hook fixtures.
+ * Render Home with hook fixtures or an optional real AuthProvider wrapper.
  *
+ * @param {React.ReactElement} [page] - Optional provider-wrapped Home element.
  * @returns {HTMLElement} Rendered Dashboard container.
  */
-function renderDashboard() {
+function renderDashboard(page = React.createElement(Dashboard)) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
 
   act(() => {
-    root.render(React.createElement(Dashboard));
+    root.render(page);
   });
 
   return container;
@@ -494,6 +500,8 @@ describe('Dashboard billing entry integration', () => {
   afterEach(() => {
     cleanup();
     jest.useRealTimers();
+    jest.restoreAllMocks();
+    global.fetch = originalFetch;
   });
 
   it('keeps the session-dependent entry response private without serializing user data', async () => {
@@ -609,6 +617,8 @@ describe('Dashboard billing entry integration', () => {
     expect(mockRouter.replace).not.toHaveBeenCalledWith('/login');
     expect(mockRouter.push).not.toHaveBeenCalledWith('/login');
     expect(element.querySelector('#applications-heading')).toBeNull();
+    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
     click(findButtonByText(element, 'Reload page'));
     expect(mockRouter.reload).toHaveBeenCalledTimes(1);
   });
@@ -662,6 +672,85 @@ describe('Dashboard billing entry integration', () => {
     };
     act(() => root.render(React.createElement(Dashboard)));
 
+    expect(element.querySelector('#applications-heading')).toBeTruthy();
+    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+  });
+
+  it.each(['anonymous', 'unavailable'])(
+    'maps an initial real provider lookup to the %s Home branch', async (outcome) => {
+      const { AuthProvider, useAuth } = jest.requireActual('../../client/contexts/AuthContext');
+      mockUseAuth.mockImplementation(useAuth);
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: outcome === 'anonymous',
+        json: jest.fn().mockResolvedValue(outcome === 'anonymous'
+          ? { data: { user: null }, error: null }
+          : { data: null, error: 'SERVICE_UNAVAILABLE' }),
+      });
+      let element;
+
+      await act(async () => {
+        element = renderDashboard(React.createElement(AuthProvider, null, React.createElement(Dashboard)));
+      });
+
+      expect(element.querySelector('#applications-heading')).toBeNull();
+      expect(mockUseJobs).not.toHaveBeenCalled();
+      expect(mockUseJobFormModal).not.toHaveBeenCalled();
+      expect(mockRouter.push).not.toHaveBeenCalled();
+      expect(mockRouter.replace).not.toHaveBeenCalled();
+      if (outcome === 'anonymous') {
+        expect(element.querySelector('#home-heading')).toBeTruthy();
+        expect(element.querySelector('[role=alert]')).toBeNull();
+      } else {
+        expect(element.querySelector('#home-heading')).toBeNull();
+        expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
+        click(findButtonByText(element, 'Reload page'));
+        expect(mockRouter.reload).toHaveBeenCalledTimes(1);
+      }
+    }
+  );
+
+  it('pauses Home after a real provider focus failure and restores the dashboard with the old form closed', async () => {
+    const { AuthProvider, useAuth } = jest.requireActual('../../client/contexts/AuthContext');
+    mockUseAuth.mockImplementation(useAuth);
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    const now = jest.spyOn(Date, 'now').mockReturnValue(100_000);
+    jest.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const authenticatedResponse = {
+      ok: true,
+      json: jest.fn().mockResolvedValue({
+        data: { user: { id: 'user-123', email: 'member@example.com' } }, error: null,
+      }),
+    };
+    global.fetch = jest.fn().mockResolvedValue(authenticatedResponse);
+    let element;
+    await act(async () => {
+      element = renderDashboard(React.createElement(AuthProvider, null, React.createElement(Dashboard)));
+    });
+    click(findButtonByText(element, 'Add Application'));
+    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+    mockUseJobs.mockClear();
+    mockUseJobFormModal.mockClear();
+    global.fetch.mockRejectedValueOnce(new Error('Network unavailable'));
+    now.mockReturnValue(130_001);
+
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+
+    expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
+    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(element.querySelector('#applications-heading')).toBeNull();
+    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
+    expect(mockRouter.push).not.toHaveBeenCalled();
+    expect(mockRouter.replace).not.toHaveBeenCalled();
+    click(findButtonByText(element, 'Reload page'));
+    expect(mockRouter.reload).toHaveBeenCalledTimes(1);
+
+    now.mockReturnValue(160_002);
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+
+    expect(element.querySelector('#applications-heading')).toBeTruthy();
+    expect(element.querySelector('[role=alert]')).toBeNull();
     expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
   });
 
