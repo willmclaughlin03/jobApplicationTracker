@@ -36,6 +36,20 @@ function sessionResponse(user) {
   return { ok: true, json: jest.fn().mockResolvedValue({ data: { user }, error: null }) };
 }
 
+/**
+ * Control request settlement so tests can deliver session results after sign-out.
+ * @returns {{promise: Promise<object>, resolve: Function, reject: Function}} Deferred request.
+ */
+function deferredRequest() {
+  let resolve;
+  let reject;
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 /** Mount a fresh provider and flush the initial session lookup into AuthProbe. */
 async function renderProvider() {
   container = document.createElement('div');
@@ -201,6 +215,64 @@ describe('AuthProvider session availability', () => {
 
     expect(latestAuth).toMatchObject({
       user: null, loading: false, authStatus: 'anonymous', canPerformUserWork: false,
+    });
+  });
+
+  it.each([
+    ['initial lookup', 'authenticated', 'success'],
+    ['initial lookup', 'unavailable', 'success'],
+    ['focus before sign-out', 'authenticated', 'success'],
+    ['focus before sign-out', 'unavailable', 'success'],
+    ['focus during sign-out', 'authenticated', 'success'],
+    ['focus during sign-out', 'unavailable', 'success'],
+    ['focus during sign-out', 'authenticated', 'network failure'],
+    ['focus during sign-out', 'unavailable', 'network failure'],
+  ])('ignores %s returning %s after sign-out settles with %s', async (timing, outcome, signOutOutcome) => {
+    const lookup = deferredRequest();
+    const logout = deferredRequest();
+    if (timing === 'initial lookup') {
+      global.fetch.mockReturnValueOnce(lookup.promise);
+    } else {
+      global.fetch.mockResolvedValueOnce(sessionResponse(sessionUser));
+    }
+    await renderProvider();
+    if (timing === 'focus before sign-out') {
+      global.fetch.mockReturnValueOnce(lookup.promise);
+      await focusAt(130_001);
+    }
+    global.fetch.mockReturnValueOnce(logout.promise);
+    const signingOut = latestAuth.signOut();
+    if (timing === 'focus during sign-out') {
+      global.fetch.mockReturnValueOnce(lookup.promise);
+      await focusAt(130_001);
+    }
+
+    await act(async () => {
+      if (signOutOutcome === 'network failure') logout.reject(new Error('Sign-out offline'));
+      else logout.resolve({ ok: true });
+      await signingOut;
+    });
+
+    expect(latestAuth).toMatchObject({
+      user: null, loading: false, authStatus: 'anonymous', canPerformUserWork: false,
+    });
+    const callsAfterSignOut = global.fetch.mock.calls.length;
+    await act(async () => {
+      if (outcome === 'authenticated') lookup.resolve(sessionResponse(sessionUser));
+      else lookup.reject(new Error('Session offline'));
+    });
+
+    expect(latestAuth).toMatchObject({
+      user: null, loading: false, authStatus: 'anonymous', canPerformUserWork: false,
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(callsAfterSignOut);
+
+    // A lookup started after sign-out can still confirm a new session normally.
+    const nextUser = { ...sessionUser, id: 'next-user' };
+    global.fetch.mockResolvedValueOnce(sessionResponse(nextUser));
+    await focusAt(160_002);
+    expect(latestAuth).toMatchObject({
+      user: nextUser, loading: false, authStatus: 'authenticated', canPerformUserWork: true,
     });
   });
 });

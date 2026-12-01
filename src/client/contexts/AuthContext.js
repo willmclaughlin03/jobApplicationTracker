@@ -60,6 +60,7 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(true);
   const [authStatus, setAuthStatus] = useState('loading');
   const lastSessionCheckRef = useRef(0);
+  const sessionGenerationRef = useRef(0);
 
   useEffect(() => {
     // One-time cleanup: remove stale sb-* keys left in localStorage from the
@@ -71,7 +72,9 @@ export function AuthProvider({ children }) {
     }
 
     // Check active session on mount via server endpoint
+    const initialSessionGeneration = sessionGenerationRef.current;
     fetchSessionUser().then(({ user: sessionUser, authStatus: sessionStatus }) => {
+      if (initialSessionGeneration !== sessionGenerationRef.current) return;
       if (sessionStatus !== 'unavailable') setUser(sessionUser);
       setAuthStatus(sessionStatus);
       setLoading(false);
@@ -91,7 +94,9 @@ export function AuthProvider({ children }) {
       if (Date.now() - lastSessionCheckRef.current < SESSION_REFETCH_THROTTLE_MS) return;
 
       lastSessionCheckRef.current = Date.now();
+      const sessionGeneration = sessionGenerationRef.current;
       fetchSessionUser().then(({ user: sessionUser, authStatus: sessionStatus }) => {
+        if (sessionGeneration !== sessionGenerationRef.current) return;
         if (sessionStatus !== 'unavailable') setUser(sessionUser);
         setAuthStatus(sessionStatus);
         if (sessionUser) {
@@ -163,9 +168,12 @@ export function AuthProvider({ children }) {
       // Network error — proceed to clear client state anyway
     }
 
-    // Clear client-side state — server already cleared the httpOnly cookies
+    // Invalidate every lookup started before sign-out settled, including during its request.
+    sessionGenerationRef.current += 1;
+    // Clear client state and finish loading even when the initial lookup is still pending.
     setUser(null);
     setAuthStatus('anonymous');
+    setLoading(false);
     lastSessionCheckRef.current = Date.now();
     return { error: null };
   };
