@@ -465,7 +465,102 @@ async function runBaselineBillingCleanup({
   ]);
 }
 
+const BILLING_SQL_STATEMENT_TIMEOUT_MS = 8_000;
+const BILLING_SQL_REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * Abort and await a timed-out SQL transport before allowing fixture cleanup.
+ * run receives the actual fetch AbortSignal; timeoutMs includes schema retries.
+ * An HTTP abort does not prove PostgreSQL stopped, so allow one enforced server
+ * statement window after abort for an already-dispatched transaction to unwind.
+ * Clears its request timer on every path and never races an abandoned promise.
+ */
+async function withBillingSqlDeadline(run, timeoutMs) {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    /** Cancel the underlying RPC transport when its request budget expires. */
+    () => controller.abort(),
+    timeoutMs
+  );
+  try {
+    const result = await run(controller.signal);
+    controller.signal.throwIfAborted();
+    return result;
+  } finally {
+    clearTimeout(timer);
+    if (controller.signal.aborted) {
+      await new Promise(
+        /** Let the server's statement timeout release any remaining SQL locks. */
+        (resolve) => setTimeout(resolve, BILLING_SQL_STATEMENT_TIMEOUT_MS)
+      );
+    }
+  }
+}
+
 jest.setTimeout(30_000);
+
+describe('billing SQL request deadlines', () => {
+  /** Use virtual time to cover hung requests without slowing the suite. */
+  beforeEach(() => jest.useFakeTimers());
+  /** Restore real timers so integration polling is unaffected. */
+  afterEach(() => jest.useRealTimers());
+
+  /** Successful SQL requests must release their deadline timer immediately. */
+  test('clears the timer after a successful request', async () => {
+    const run = jest.fn().mockResolvedValue([{ ready: true }]);
+    await expect(withBillingSqlDeadline(run, 1_000)).resolves.toEqual([{ ready: true }]);
+    expect(run.mock.calls[0][0].aborted).toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /** Ordinary SQL errors must propagate without retaining a request timer. */
+  test('clears the timer after a SQL error', async () => {
+    const error = new Error('SQL failed');
+    await expect(withBillingSqlDeadline(jest.fn().mockRejectedValue(error), 1_000))
+      .rejects.toBe(error);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /**
+   * Model an abort-aware transport that takes time to settle after cancellation.
+   * Neither the client deadline nor abort alone may let cleanup run early.
+   */
+  test.each([1_000, BILLING_SQL_REQUEST_TIMEOUT_MS])(
+    'awaits transport settlement and SQL rollback after the %i ms deadline',
+    /** Exercise both the catalog-poll budget and blocker/claim request budget. */
+    async (timeoutMs) => {
+      let signal;
+      let rejectRequest;
+      let settled = false;
+      const error = new Error('Request aborted');
+      const request = withBillingSqlDeadline(
+        /** Hold the mock transport open even after its signal has been aborted. */
+        (requestSignal) => {
+          signal = requestSignal;
+          return new Promise(
+            /** Expose settlement independently of the timer to detect races. */
+            (_resolve, reject) => { rejectRequest = reject; }
+          );
+        },
+        timeoutMs
+      ).finally(
+        /** Represent fixture cleanup, which must follow all SQL settlement. */
+        () => { settled = true; }
+      );
+      const rejected = expect(request).rejects.toBe(error);
+      await jest.advanceTimersByTimeAsync(timeoutMs);
+      expect(signal.aborted).toBe(true);
+      expect(settled).toBe(false);
+      rejectRequest(error);
+      await jest.advanceTimersByTimeAsync(BILLING_SQL_STATEMENT_TIMEOUT_MS - 1);
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      await rejected;
+      expect(settled).toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
+    }
+  );
+});
 
 describe('billing baseline cleanup guard', () => {
   test.each([
@@ -539,38 +634,50 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
    * while keeping helper result shapes normalized for callers.
    *
    * @param {string} query SQL statement or migration body to run.
+   * @param {object} options optional transport deadline for concurrency probes.
    * @returns {Promise<object[]>} normalized row array from normalizeExecSqlRows().
    * Side effects/connections: uses serviceClient.rpc('exec_sql'), retries
    * PostgREST schema-cache lag, waits between retries, and throws setup
    * guidance when the helper RPC is missing.
    */
-  async function execSql(query) {
-    let lastError = null;
+  async function execSql(query, { timeoutMs } = {}) {
+    /** Share one abort signal across schema-cache retries within the deadline. */
+    async function run(signal) {
+      let lastError = null;
 
-    for (let attempt = 0; attempt < 10; attempt += 1) {
-      const { data, error } = await serviceClient.rpc('exec_sql', { query });
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        signal?.throwIfAborted();
+        const request = serviceClient.rpc('exec_sql', { query });
+        const { data, error } = await (signal ? request.abortSignal(signal) : request);
+        signal?.throwIfAborted();
 
-      if (!error) {
-        return normalizeExecSqlRows(data);
-      }
+        if (!error) {
+          return normalizeExecSqlRows(data);
+        }
 
-      lastError = error;
+        lastError = error;
 
-      if (isExecSqlHelperMissingError(error)) {
-        throw new Error(
-          'Billing migration integration tests require a service-role-only '
-          + 'public.exec_sql(query text) RPC helper in the target test database.'
+        if (isExecSqlHelperMissingError(error)) {
+          throw new Error(
+            'Billing migration integration tests require a service-role-only '
+            + 'public.exec_sql(query text) RPC helper in the target test database.'
+          );
+        }
+
+        if (!isRpcSchemaCacheError(error)) {
+          throw error;
+        }
+
+        await new Promise(
+          /** Briefly wait for PostgREST's schema cache before the next attempt. */
+          (resolve) => setTimeout(resolve, 250)
         );
       }
 
-      if (!isRpcSchemaCacheError(error)) {
-        throw error;
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      throw lastError;
     }
 
-    throw lastError;
+    return timeoutMs === undefined ? run() : withBillingSqlDeadline(run, timeoutMs);
   }
 
   async function reloadPostgrestSchema() {
@@ -610,6 +717,60 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     return callBillingRpc(serviceClient, fn, args, {
       retryOnSchemaLag: !billingRpcSchemaPrimed,
     });
+  }
+
+  /**
+   * Start a claim only after a separate SQL transaction visibly holds its lock.
+   * The fixed blocker SQL waits for a real waiter before changing the fixture;
+   * polling is bounded and all started requests settle before fixture cleanup.
+   * @param {string} blockerSql fixed test SQL with a five-second waiter deadline.
+   * @param {string} claimSql fixed SQL resolving its fixture without interpolation.
+   * @returns {Promise<object>} normalized claim response from the competing backend.
+   * Side effects: runs disposable-only SQL/RPC calls and short polling timers.
+   */
+  async function claimWhileBillingLockIsHeld(blockerSql, claimSql) {
+    let blockerFinished = false;
+    const blocker = execSql(blockerSql, { timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS }).then(
+      /** Record SQL completion without leaving a rejected request unhandled. */
+      () => { blockerFinished = true; return { ok: true }; },
+      /** Keep failure output independent of fixture identifiers or SQL payloads. */
+      () => { blockerFinished = true; return { ok: false }; }
+    );
+    let claim;
+    try {
+      const deadline = Date.now() + 5_000;
+      let ready = false;
+      while (Date.now() < deadline && !blockerFinished) {
+        const rows = await execSql(`
+          SELECT EXISTS (
+            SELECT 1 FROM pg_catalog.pg_stat_activity AS activity
+            JOIN pg_catalog.pg_locks AS held ON held.pid = activity.pid
+            WHERE activity.application_name = 'billing-compatibility-blocker'
+              AND held.locktype = 'advisory' AND held.granted
+              AND held.mode = 'ExclusiveLock' AND held.objsubid = 2
+          ) AS ready
+        `, { timeoutMs: 1_000 });
+        if (rows[0]?.ready === true) {
+          ready = true;
+          break;
+        }
+        await new Promise(
+          /** Delay the next catalog poll without retaining a background timer. */
+          (resolve) => setTimeout(resolve, 25)
+        );
+      }
+      if (!ready || blockerFinished) {
+        throw new Error('Billing compatibility blocker did not acquire its test lock');
+      }
+      claim = execSql(claimSql, { timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS });
+      const [blockerResult, claimResult] = await Promise.all([blocker, claim]);
+      if (!blockerResult.ok) {
+        throw new Error('Billing compatibility blocker did not observe and release a competing claim');
+      }
+      return { data: claimResult[0]?.claim, error: null };
+    } finally {
+      await Promise.allSettled([blocker, claim]);
+    }
   }
 
   /**
@@ -1120,6 +1281,14 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     // A separate RPC commits the column change before the index scan begins.
     await execSql(readFileSync(join(process.cwd(), 'supabase', 'migrations',
       '20261129000100_index_unresolved_checkout_sessions.sql'), 'utf8'));
+    // PostgREST hoists the test-only RPC's statement limit before executing SQL;
+    // SET statement_timeout inside exec_sql's query would not arm that timer.
+    // Keep this helper bounded for later probes too; it exists only on the
+    // disposable integration target, not in the application migration chain.
+    await execSql(`
+      ALTER FUNCTION public.exec_sql(text) SET statement_timeout = '8s';
+      ALTER FUNCTION public.exec_sql(text) SET lock_timeout = '2s';
+    `);
     await reloadPostgrestSchema();
 
     clientA = await signInAsUser(createClient, serviceClient, USER_A_EMAIL);
@@ -1127,6 +1296,63 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
 
     await clearBaselineRows();
   });
+
+  /**
+   * Exercise PostgREST's hoisted timeout, not merely the function's GUC value.
+   * The server must cancel sleep before the client's ten-second abort deadline.
+   */
+  test('exec_sql enforces its server deadline before client cancellation', async () => {
+    await expect(execSql('SELECT pg_catalog.pg_sleep(9)', {
+      timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS,
+    })).rejects.toMatchObject({ code: '57014' });
+  });
+
+  test.each([
+    ['direct role grant', `
+      GRANT EXECUTE ON FUNCTION public.claim_billing_checkout_session(uuid,text)
+        TO billing_compatibility_unintended;
+    `],
+    ['inherited service-role grant', `GRANT service_role TO billing_compatibility_unintended;`],
+    ['PUBLIC grant', `
+      GRANT EXECUTE ON FUNCTION public.claim_billing_checkout_session(uuid,text) TO PUBLIC;
+    `],
+    ['anon grant', `
+      GRANT EXECUTE ON FUNCTION public.claim_billing_checkout_session(uuid,text) TO anon;
+    `],
+    ['authenticated grant', `
+      GRANT EXECUTE ON FUNCTION public.claim_billing_checkout_session(uuid,text) TO authenticated;
+    `],
+  ])(
+    'compatibility security postcondition rejects %s',
+    /**
+     * Execute the migration's actual guard against controlled ACL/membership
+     * drift. The expected exception rolls back the role and grant together;
+     * the clean precheck proves owner/service_role access is still accepted.
+     */
+    async (_label, grantSql) => {
+      const migration = readFileSync(join(process.cwd(), 'supabase', 'migrations',
+        '20261130022403_repair_billing_compatibility_contract.sql'), 'utf8');
+      const postcondition = migration.match(/DO \$postconditions\$[\s\S]*?\$postconditions\$;/)?.[0];
+      expect(postcondition).toBeDefined();
+      await execSql(`
+        ${postcondition}
+        DO $acl_test$
+        BEGIN
+          BEGIN
+            CREATE ROLE billing_compatibility_unintended NOLOGIN INHERIT;
+            ${grantSql}
+            ${postcondition}
+            RAISE EXCEPTION 'RPC security postcondition accepted unintended EXECUTE access';
+          EXCEPTION WHEN SQLSTATE '55000' THEN
+            IF SQLERRM <> 'Billing compatibility repair failed its RPC security postcondition' THEN
+              RAISE;
+            END IF;
+          END;
+        END;
+        $acl_test$;
+      `, { timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS });
+    }
+  );
 
   afterAll(async () => {
     if (!serviceClient) return;
@@ -3062,11 +3288,137 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
         END IF;
       END;
       $test$;
-    `);
+    `, { timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS });
     const session = await serviceClient.from('billing_checkout_sessions')
       .select('status, resolved_at').eq('user_id', checkoutUserId).single();
     expect(session.error).toBeNull();
     expect(session.data).toEqual({ status: 'open', resolved_at: null });
+  });
+
+  /**
+   * Prove wall-clock expiry is evaluated after waiting on another transaction.
+   * The blocker changes expiry only after observing the claim's ungranted lock,
+   * then lets that time pass before committing. A transaction-start clock fails.
+   */
+  test('claim reconciles expiry while waiting on another billing transaction', async () => {
+    const checkoutUserId = await createTempUser('billing-blocked-expiry');
+    const inserted = await serviceClient.from('billing_checkout_sessions').insert({
+      user_id: checkoutUserId, plan: 'premium_monthly', status: 'open',
+      stripe_checkout_session_id: 'cs_test_compatibility_blocked_expiry',
+      checkout_url: 'https://checkout.stripe.test/compatibility-blocked-expiry',
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+    });
+    expect(inserted.error).toBeNull();
+
+    const claim = await claimWhileBillingLockIsHeld(`
+      DO $test$
+      DECLARE
+        fixture_user uuid;
+        deadline timestamptz := pg_catalog.clock_timestamp() + interval '5 seconds';
+      BEGIN
+        PERFORM pg_catalog.set_config('application_name', 'billing-compatibility-blocker', true);
+        SELECT user_id INTO STRICT fixture_user FROM public.billing_checkout_sessions
+        WHERE stripe_checkout_session_id = 'cs_test_compatibility_blocked_expiry';
+        PERFORM pg_catalog.pg_advisory_xact_lock(
+          pg_catalog.hashtext(fixture_user::text), pg_catalog.hashtext('billing_storage_transition')
+        );
+        LOOP
+          EXIT WHEN EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks AS held
+            JOIN pg_catalog.pg_locks AS waiting
+              ON waiting.locktype = held.locktype AND waiting.database = held.database
+              AND waiting.classid = held.classid AND waiting.objid = held.objid
+              AND waiting.objsubid = held.objsubid
+            WHERE held.pid = pg_catalog.pg_backend_pid()
+              AND held.locktype = 'advisory' AND held.granted
+              AND waiting.pid <> held.pid AND NOT waiting.granted
+          );
+          IF pg_catalog.clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'No competing claim waited for the expiry test lock';
+          END IF;
+          PERFORM pg_catalog.pg_sleep(0.025);
+        END LOOP;
+        UPDATE public.billing_checkout_sessions
+        SET expires_at = pg_catalog.clock_timestamp() + interval '100 milliseconds'
+        WHERE stripe_checkout_session_id = 'cs_test_compatibility_blocked_expiry';
+        PERFORM pg_catalog.pg_sleep(0.2);
+      END;
+      $test$;
+    `, `
+      SELECT public.claim_billing_checkout_session(user_id, 'premium_monthly') AS claim
+      FROM public.billing_checkout_sessions
+      WHERE stripe_checkout_session_id = 'cs_test_compatibility_blocked_expiry'
+    `);
+    expect(claim.error).toBeNull();
+    expect(claim.data.action).toBe('reconcile');
+    const session = await serviceClient.from('billing_checkout_sessions')
+      .select('status, resolved_at').eq('user_id', checkoutUserId).single();
+    expect(session.error).toBeNull();
+    expect(session.data).toEqual({ status: 'open', resolved_at: null });
+  });
+
+  /**
+   * Recheck eligibility after a writer commits while the claim is lock-blocked.
+   * The caller first observes canceled; the blocker changes it to active only
+   * after seeing the competing claim wait, which must return without reserving.
+   */
+  test('claim rechecks eligibility after a competing subscription writer commits', async () => {
+    const checkoutUserId = await createTempUser('billing-blocked-eligibility');
+    await ensureBillingCustomer(checkoutUserId, {
+      stripe_customer_id: 'cus_compatibility_blocked_eligibility',
+    });
+    const inserted = await serviceClient.from('billing_subscriptions').insert({
+      user_id: checkoutUserId,
+      stripe_customer_id: 'cus_compatibility_blocked_eligibility',
+      stripe_subscription_id: 'sub_compatibility_blocked_eligibility',
+      status: 'canceled',
+    }).select('status').single();
+    expect(inserted.error).toBeNull();
+    expect(inserted.data.status).toBe('canceled');
+
+    const claim = await claimWhileBillingLockIsHeld(`
+      DO $test$
+      DECLARE
+        fixture_user uuid;
+        deadline timestamptz := pg_catalog.clock_timestamp() + interval '5 seconds';
+      BEGIN
+        PERFORM pg_catalog.set_config('application_name', 'billing-compatibility-blocker', true);
+        SELECT user_id INTO STRICT fixture_user FROM public.billing_subscriptions
+        WHERE stripe_subscription_id = 'sub_compatibility_blocked_eligibility';
+        PERFORM pg_catalog.pg_advisory_xact_lock(
+          pg_catalog.hashtext(fixture_user::text), pg_catalog.hashtext('billing_storage_transition')
+        );
+        LOOP
+          EXIT WHEN EXISTS (
+            SELECT 1 FROM pg_catalog.pg_locks AS held
+            JOIN pg_catalog.pg_locks AS waiting
+              ON waiting.locktype = held.locktype AND waiting.database = held.database
+              AND waiting.classid = held.classid AND waiting.objid = held.objid
+              AND waiting.objsubid = held.objsubid
+            WHERE held.pid = pg_catalog.pg_backend_pid()
+              AND held.locktype = 'advisory' AND held.granted
+              AND waiting.pid <> held.pid AND NOT waiting.granted
+          );
+          IF pg_catalog.clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'No competing claim waited for the eligibility test lock';
+          END IF;
+          PERFORM pg_catalog.pg_sleep(0.025);
+        END LOOP;
+        UPDATE public.billing_subscriptions SET status = 'active'
+        WHERE stripe_subscription_id = 'sub_compatibility_blocked_eligibility';
+      END;
+      $test$;
+    `, `
+      SELECT public.claim_billing_checkout_session(user_id, 'premium_monthly') AS claim
+      FROM public.billing_subscriptions
+      WHERE stripe_subscription_id = 'sub_compatibility_blocked_eligibility'
+    `);
+    expect(claim.error).toBeNull();
+    expect(claim.data).toEqual({ action: 'ineligible', session: null });
+    const reservations = await serviceClient.from('billing_checkout_sessions')
+      .select('id').eq('user_id', checkoutUserId);
+    expect(reservations.error).toBeNull();
+    expect(reservations.data).toEqual([]);
   });
 
   test('completion stays reserved across concurrent claims until its subscription resolves', async () => {
