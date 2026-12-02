@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-01` - `Concurrent Add reconciliation recovery`: Keep committed submissions pending until their list read succeeds, share reconciliation reads, and retry reads discarded by concurrent mutations. Preserve pending work through same-account auth pauses, discard it on account changes, and stop automatic reads on fetch errors. All 101 tests across four focused suites, targeted ESLint, and whitespace checks pass.
+
 - `2026-12-01` - `Active list refresh after dashboard replacement`: Route stale committed Add results through the account owner's active list callback, including canceled submissions whose original page unmounted. Deduplicate refreshes across submission observers while preserving replacement drafts, auth pauses, and account isolation. All 95 tests across four focused suites, targeted ESLint, and whitespace checks pass.
 
 - `2026-12-01` - `Canceled Add list reconciliation`: Track dashboard mount state separately from submission ownership so a stale committed Add refreshes the mounted list after cancellation. Preserve replacement drafts and suppress reads after unmount. The regression reproduces before correction; all 82 page/job-hook tests, targeted ESLint, and whitespace checks pass.

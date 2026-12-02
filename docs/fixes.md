@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-01` - `Concurrent Adds could invalidate the only reconciliation read`: Submissions were marked reconciled before their read applied, so another successful Add could discard that read and leave an earlier committed row missing. Fix: serialize pending reconciliation batches, retry stale reads through the active account list, and mark submissions complete only after success. Cover one/multiple stale Adds, pause recovery, sign-out/account isolation, and fetch-error retry boundaries. All 101 focused tests, targeted ESLint, and whitespace checks pass.
+
 - `2026-12-01` - `Canceled Adds could disappear from the recovered list`: A canceled save completing after the replacement dashboard's initial fetch had no active form observer, and the old page's mount guard skipped reconciliation. Fix: register the current list refresh with the account owner and refresh once per stale committed submission, even from an unmounted page. Cover completion before/after recovery and duplicate observers; existing draft and account-isolation regressions remain green. All 95 focused tests, targeted ESLint, and whitespace checks pass.
 
 - `2026-12-01` - `Canceling a retained Add suppressed the committed row refresh`: Submission cleanup marked its callback inactive, preventing list reconciliation even while the recovered dashboard stayed mounted. Fix: guard stale committed-result refetches with a separate mount-state ref while keeping form closure and submission cleanup behind the active-owner guard. Extend the cancellation regression to require exactly one refetch and preserve the replacement draft. All 82 page/job-hook tests, targeted ESLint, and whitespace checks pass.

@@ -3,6 +3,32 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 const DashboardStateContext = createContext(null);
 
 /**
+ * Serialize reads for an account's pending Adds until each batch is applied.
+ * jobsRefresh holds the active list callback and submission identities. Reads
+ * discarded by a concurrent mutation retry; query errors stop automatic reads,
+ * and an auth pause leaves pending work for the next verified list owner.
+ */
+async function refreshPendingAdds(jobsRefresh) {
+  if (jobsRefresh.running) return;
+  jobsRefresh.running = true;
+  try {
+    while (jobsRefresh.callback && jobsRefresh.pending.size > 0) {
+      const callback = jobsRefresh.callback;
+      const submissions = [...jobsRefresh.pending];
+      const result = await callback();
+      if (callback !== jobsRefresh.callback || result?.stale) continue;
+      if (!result?.success) return;
+      for (const submission of submissions) {
+        jobsRefresh.reconciled.add(submission);
+        jobsRefresh.pending.delete(submission);
+      }
+    }
+  } finally {
+    jobsRefresh.running = false;
+  }
+}
+
+/**
  * Keep one account's drafts and filters in memory while private UI is unmounted.
  * Home keys this owner by user ID and removes it on sign-out; nothing is persisted
  * to browser storage or shared across accounts. Children may be the paused shell.
@@ -10,7 +36,7 @@ const DashboardStateContext = createContext(null);
 export function DashboardStateProvider({ children }) {
   const owner = useRef({
     values: new Map(),
-    jobsRefresh: { callback: null, reconciled: new WeakSet() },
+    jobsRefresh: { callback: null, reconciled: new WeakSet(), pending: new Set(), running: false },
   });
   // A pause keeps this owner mounted; leaving the account erases its saved values.
   useEffect(() => {
@@ -23,27 +49,28 @@ export function DashboardStateProvider({ children }) {
 /**
  * Route late Add completions to this account's currently mounted job list.
  * Register refetch only while private work is mounted; old pages may request a
- * refresh for a submission, but multiple observers of that submission refresh
- * once. The account owner is discarded on sign-out or account change.
+ * refresh for a submission, but observers share pending reads and reconciliation
+ * completes only after a successful read. Sign-out/account changes discard it.
  * @param {Function} refetch - The mounted list's existing fetch callback.
- * @returns {Function} Refreshes the active list once for the supplied submission.
+ * @returns {Function} Queues reconciliation for the supplied submission.
  */
 export function useDashboardJobsRefresh(refetch) {
   const owner = useContext(DashboardStateContext);
-  const localRefresh = useRef({ callback: null, reconciled: new WeakSet() });
+  const localRefresh = useRef({ callback: null, reconciled: new WeakSet(), pending: new Set(), running: false });
   const jobsRefresh = owner?.jobsRefresh ?? localRefresh.current;
 
   useEffect(() => {
     jobsRefresh.callback = refetch;
+    void refreshPendingAdds(jobsRefresh);
     return () => {
       if (jobsRefresh.callback === refetch) jobsRefresh.callback = null;
     };
   }, [jobsRefresh, refetch]);
 
   return useCallback((submission) => {
-    if (!jobsRefresh.callback || jobsRefresh.reconciled.has(submission)) return;
-    jobsRefresh.reconciled.add(submission);
-    void jobsRefresh.callback();
+    if (jobsRefresh.reconciled.has(submission)) return;
+    jobsRefresh.pending.add(submission);
+    void refreshPendingAdds(jobsRefresh);
   }, [jobsRefresh]);
 }
 

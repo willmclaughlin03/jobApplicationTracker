@@ -924,7 +924,7 @@ describe('Dashboard billing entry integration', () => {
 
       mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
       await act(async () => root.render(React.createElement(Dashboard)));
-      expect(mockApiGet).toHaveBeenCalledTimes(readsWhilePaused + 1);
+      expect(mockApiGet).toHaveBeenCalledTimes(readsWhilePaused + (timing === 'before recovery' ? 2 : 1));
       click(findButtonByText(element, 'Add Application'));
       changeInput(element.querySelector('#company'), 'Replacement company');
       if (timing === 'after recovery') {
@@ -941,6 +941,125 @@ describe('Dashboard billing entry integration', () => {
       expect(mockLatestJobTableProps.jobs).toEqual([committedJob]);
       expect(element.querySelector('#company').value).toBe('Replacement company');
       expect(mockApiPost).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each([1, 2])(
+    'reconciles %i stale Adds when a concurrent Add invalidates their list read', async (staleCount) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+      const user = { id: 'user-123' };
+      let jobs = [];
+      mockApiGet.mockImplementation(async () => ({ data: { data: { data: jobs, count: jobs.length } }, error: null }));
+      const staleAdds = [];
+      const element = renderDashboard();
+      await act(async () => {});
+      for (let index = 0; index < staleCount; index += 1) {
+        const job = { id: `old-${index}`, company: `Old company ${index}`, position: 'Engineer', status: 'applied' };
+        let finishSave;
+        mockApiPost.mockReturnValueOnce(new Promise(resolve => { finishSave = resolve; }));
+        click(findButtonByText(element, 'Add Application'));
+        let pendingSave;
+        act(() => { pendingSave = mockLatestJobFormProps.onSubmit(job); });
+        staleAdds.push({ job, finishSave, pendingSave });
+        click(findButtonByText(element.querySelector('form'), 'Cancel'));
+        mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+        act(() => root.render(React.createElement(Dashboard)));
+        mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+        await act(async () => root.render(React.createElement(Dashboard)));
+      }
+
+      const newJob = { id: 'new-job', company: 'New company', position: 'Engineer', status: 'applied' };
+      let finishNewSave;
+      mockApiPost.mockReturnValueOnce(new Promise(resolve => { finishNewSave = resolve; }));
+      click(findButtonByText(element, 'Add Application'));
+      let pendingNewSave;
+      act(() => { pendingNewSave = mockLatestJobFormProps.onSubmit(newJob); });
+
+      let finishListRead;
+      mockApiGet.mockReturnValueOnce(new Promise(resolve => { finishListRead = resolve; }));
+      const readsBeforeReconciliation = mockApiGet.mock.calls.length;
+      for (const { job, finishSave, pendingSave } of staleAdds) {
+        await act(async () => {
+          jobs = [job, ...jobs];
+          finishSave({ data: { data: [job] }, error: null });
+          await pendingSave;
+        });
+      }
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeReconciliation + 1);
+
+      await act(async () => {
+        jobs = [newJob, ...jobs];
+        finishNewSave({ data: { data: [newJob], storageSummary: { status: 'terminal_free' } }, error: null });
+        await pendingNewSave;
+      });
+      expect(mockLatestJobTableProps.jobs).toEqual([newJob]);
+      await act(async () => {
+        finishListRead({ data: { data: { data: [staleAdds[0].job], count: 1 } }, error: null });
+      });
+
+      expect(mockLatestJobTableProps.jobs).toEqual(jobs);
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeReconciliation + 2);
+      expect(mockApiPost).toHaveBeenCalledTimes(staleCount + 1);
+    }
+  );
+
+  it.each(['unavailable', 'signed_out_local', 'different-account', 'read failure'])(
+    'guards pending Add reconciliation across %s', async (transition) => {
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      const user = { id: 'user-123' };
+      const jobsState = buildJobsState(null);
+      const replacementJobsState = buildJobsState(null);
+      replacementJobsState.refetch.mockResolvedValue({ success: true });
+      let finishSave;
+      let finishRead;
+      jobsState.addJob.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+      jobsState.refetch.mockReturnValue(new Promise(resolve => { finishRead = resolve; }));
+      mockUseJobs.mockReturnValue(jobsState);
+      const element = renderDashboard();
+      click(findButtonByText(element, 'Add Application'));
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit({ company: 'Saved company' }); });
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      act(() => root.render(React.createElement(Dashboard)));
+      await act(async () => {
+        finishSave({ success: false, stale: true, data: { id: 'saved-job', company: 'Saved company' } });
+        await pendingSave;
+      });
+      expect(jobsState.refetch).toHaveBeenCalledTimes(1);
+
+      if (transition !== 'read failure') {
+        mockUseJobs.mockReturnValue(replacementJobsState);
+        mockUseAuth.mockReturnValue(transition === 'different-account'
+          ? { user: { id: 'user-456' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true }
+          : { user: transition === 'unavailable' ? user : null, loading: false, authStatus: transition, canPerformUserWork: false });
+        act(() => root.render(React.createElement(Dashboard)));
+      }
+      await act(async () => {
+        finishRead(transition === 'read failure'
+          ? { success: false, error: 'Unable to load applications' }
+          : { success: false, stale: true });
+      });
+      expect(jobsState.refetch).toHaveBeenCalledTimes(1);
+      expect(replacementJobsState.refetch).not.toHaveBeenCalled();
+
+      if (transition === 'read failure') {
+        mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+        act(() => root.render(React.createElement(Dashboard)));
+        mockUseJobs.mockReturnValue(replacementJobsState);
+      }
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      const expectedRefreshes = transition === 'unavailable' || transition === 'read failure' ? 1 : 0;
+      expect(replacementJobsState.refetch).toHaveBeenCalledTimes(expectedRefreshes);
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      expect(replacementJobsState.refetch).toHaveBeenCalledTimes(expectedRefreshes);
     }
   );
 
