@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-01` - `Canceled Add list reconciliation`: Track dashboard mount state separately from submission ownership so a stale committed Add refreshes the mounted list after cancellation. Preserve replacement drafts and suppress reads after unmount. The regression reproduces before correction; all 82 page/job-hook tests, targeted ESLint, and whitespace checks pass.
+
 - `2026-12-01` - `Retained Add submission recovery`: Keep one pending Add promise with its account-owned draft across auth pauses, block repeat submission, and reconcile the committed row only from the live form owner after recovery. Release failed submissions for retry and detach completed callbacks from canceled/replaced drafts or changed accounts. All 117 tests across five focused suites, targeted ESLint, and whitespace checks pass.
 
 - `2026-12-01` - `Homepage rendering and workspace recovery`: Render public homepage content, sign-in links, and metadata in the initial server/client response; verified visitors then enter the dashboard. Retain Add/Edit drafts and filters in an account-owned memory store while unavailable auth unmounts private work, and erase the store on sign-out/account changes. Keep role details visible at every width. All 176 focused tests, repository lint, production build, protected-page artifact checks, HTTP smoke checks, and six responsive widths pass. Local validation reused Next.js 16.2.12 rather than the pinned 16.3.3; four full-suite dependency-loading failures also reproduce on the unchanged baseline.

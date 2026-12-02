@@ -80,6 +80,14 @@ export default function DashboardPage() {
   const isAddFormActiveRef = useRef(false);
   const shouldRestoreAddFocusRef = useRef(false);
   const deleteInFlightRef = useRef(false);
+  const pageMountedRef = useRef(false);
+
+  /** Keep list reconciliation eligible until this page unmounts, even after form cancellation. */
+  useEffect(() => {
+    pageMountedRef.current = true;
+    return () => { pageMountedRef.current = false; };
+  }, []);
+
   const [statusFilter, setStatusFilter] = useDashboardState('statusFilter', null);
   const [searchQuery, setSearchQuery] = useDashboardState('searchQuery', '');
   const [searchResetKey, setSearchResetKey] = useDashboardState('searchResetKey', 0);
@@ -152,15 +160,15 @@ export default function DashboardPage() {
   } = useJobFormModal();
   const saving = mutationSaving || Boolean(addSubmission);
 
-  // Only the live owner of this submission may consume its outcome. Pauses keep
-  // the promise; cancellation, another draft, or another account detach it.
+  // A detached form must not hide a committed row from the still-mounted page.
+  // Only the active submission owner may close or clear the current form.
   useEffect(() => {
     if (!addSubmission) return undefined;
     let active = true;
     addSubmission.promise.then(result => {
+      if (pageMountedRef.current && result.stale && result.data) void refetch();
       if (!active) return;
       if (result.success || (result.stale && result.data)) {
-        if (result.stale) void refetch();
         shouldRestoreAddFocusRef.current = isAddFormActiveRef.current;
         closeAddForm();
       } else {

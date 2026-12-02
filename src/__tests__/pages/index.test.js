@@ -953,7 +953,7 @@ describe('Dashboard billing entry integration', () => {
     }
   );
 
-  it('does not let a pre-pause save callback erase a replacement Add draft', async () => {
+  it('refetches a detached stale Add once while mounted without erasing a replacement draft', async () => {
     mockRenderRealForms = true;
     mockUseJobFormModal.mockImplementation(useControlledJobFormState);
     let finishSave;
@@ -979,6 +979,7 @@ describe('Dashboard billing entry integration', () => {
       await pendingSave;
     });
     expect(element.querySelector('#company').value).toBe('Replacement company');
+    expect(jobsState.refetch).toHaveBeenCalledTimes(1);
 
     mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
     act(() => root.render(React.createElement(Dashboard)));
