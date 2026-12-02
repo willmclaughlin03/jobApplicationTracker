@@ -43,6 +43,7 @@ let mockLatestJobTableProps = null;
 let mockLatestEditModalProps = null;
 let mockLatestDeleteModalProps = null;
 let mockLatestJobFormProps = null;
+let mockRenderRealForms = false;
 const mockWideMediaQuery = {
   matches: false,
   addEventListener: jest.fn(),
@@ -200,6 +201,9 @@ jest.mock('../../client/components/JobForm', () => {
   /** Expose page-owned Add callbacks without duplicating component validation. */
   return function MockJobForm(props) {
     mockLatestJobFormProps = props;
+    if (mockRenderRealForms) {
+      return React.createElement(jest.requireActual('../../client/components/JobForm').default, props);
+    }
     return React.createElement('div', { 'data-testid': 'job-form' }, [
       React.createElement('button', {
         key: 'cancel',
@@ -221,6 +225,9 @@ jest.mock('../../client/components/EditModal', () => {
   /** Capture edit-modal callbacks and expose one dialog-owned focus target. */
   return function MockEditModal(props) {
     mockLatestEditModalProps = props;
+    if (mockRenderRealForms) {
+      return React.createElement(jest.requireActual('../../client/components/EditModal').default, props);
+    }
     return React.createElement('div', { role: 'dialog' }, React.createElement('input', {
       'aria-label': 'Edit company',
       defaultValue: props.job.company,
@@ -335,20 +342,7 @@ function buildJobFormState() {
  * @returns {object} Stateful useJobFormModal-compatible contract.
  */
 function useControlledJobFormState() {
-  const [showForm, setShowForm] = React.useState(false);
-  const [editingJob, setEditingJob] = React.useState(null);
-
-  return {
-    showForm,
-    editingJob,
-    toggleAddForm: () => setShowForm((current) => !current),
-    closeAddForm: () => setShowForm(false),
-    openEditForm: (job) => {
-      setEditingJob(job);
-      setShowForm(false);
-    },
-    closeEditForm: () => setEditingJob(null),
-  };
+  return jest.requireActual('../../client/hooks/useJobFormModal').useJobFormModal();
 }
 
 /**
@@ -484,6 +478,7 @@ describe('Dashboard billing entry integration', () => {
     mockLatestEditModalProps = null;
     mockLatestDeleteModalProps = null;
     mockLatestJobFormProps = null;
+    mockRenderRealForms = false;
     mockSignOut.mockResolvedValue({ error: null });
     mockUseAuth.mockReturnValue({
       user: { id: 'user-123', email: 'member@example.com' },
@@ -514,7 +509,7 @@ describe('Dashboard billing entry integration', () => {
     expect(mockUseJobs).not.toHaveBeenCalled();
   });
 
-  it('shows a neutral branded status without mounting private hooks while authentication loads', () => {
+  it('shows the public homepage without private work until the first session resolves', () => {
     mockUseAuth.mockReturnValue({
       user: null,
       loading: true,
@@ -524,10 +519,17 @@ describe('Dashboard billing entry integration', () => {
     const element = renderDashboard();
 
     expect(element.querySelector('.public-page-root')).toBeTruthy();
-    expect(element.querySelector('[role=status]').textContent).toContain('Opening TrackTheApp');
-    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(element.querySelector('#home-heading')).toBeTruthy();
+    expect(element.querySelector('a[href="/login"]').textContent).toBe('Sign in');
     expect(mockUseJobs).not.toHaveBeenCalled();
     expect(mockUseJobFormModal).not.toHaveBeenCalled();
+
+    mockUseAuth.mockReturnValue({
+      user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true,
+    });
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(element.querySelector('#applications-heading')).toBeTruthy();
   });
 
   it('shows the homepage to anonymous visitors without redirecting or mounting private hooks', () => {
@@ -638,7 +640,8 @@ describe('Dashboard billing entry integration', () => {
     expect(mockUseJobFormModal).not.toHaveBeenCalled();
   });
 
-  it('does not automatically replay an active draft after unavailable auth recovers', () => {
+  it('restores the same account form and all filters after an unavailable check', () => {
+    jest.useFakeTimers();
     let authState = {
       user: { id: 'user-123', email: null },
       loading: false,
@@ -652,9 +655,18 @@ describe('Dashboard billing entry integration', () => {
 
     click(findButtonByText(element, 'Add Application'));
     expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+    act(() => {
+      mockLatestSidebarProps.onFilterChange('interviewing');
+      mockLatestSidebarProps.onSalaryFilterMinChange(60000);
+      mockLatestSidebarProps.onSalaryFilterMaxChange(120000);
+      mockLatestActivityProps.onDateToggle('2026-08-01');
+    });
+    changeInput(element.querySelector('#job-search'), 'Saved search');
+    act(() => jest.advanceTimersByTime(300));
+    changeInput(element.querySelector('#job-search'), 'Pending search');
 
     authState = {
-      user: null,
+      user: { id: 'user-123', email: null },
       loading: false,
       authStatus: 'unavailable',
       canPerformUserWork: false,
@@ -662,6 +674,9 @@ describe('Dashboard billing entry integration', () => {
     };
     act(() => root.render(React.createElement(Dashboard)));
     expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+    mockUseJobs.mockClear();
+    act(() => jest.advanceTimersByTime(1000));
+    expect(mockUseJobs).not.toHaveBeenCalled();
 
     authState = {
       user: { id: 'user-123', email: null },
@@ -673,7 +688,13 @@ describe('Dashboard billing entry integration', () => {
     act(() => root.render(React.createElement(Dashboard)));
 
     expect(element.querySelector('#applications-heading')).toBeTruthy();
-    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+    expect(mockUseJobs).toHaveBeenLastCalledWith(
+      'user-123', 'interviewing', 'Saved search', 60000, 120000, new Set(['2026-08-01'])
+    );
+    expect(element.querySelector('#job-search').value).toBe('Pending search');
+    act(() => jest.advanceTimersByTime(300));
+    expect(mockUseJobs.mock.calls.at(-1)[2]).toBe('Pending search');
   });
 
   it.each(['anonymous', 'unavailable'])(
@@ -709,7 +730,7 @@ describe('Dashboard billing entry integration', () => {
     }
   );
 
-  it('pauses Home after a real provider focus failure and restores the dashboard with the old form closed', async () => {
+  it('pauses Home after a real provider focus failure and restores the same account form', async () => {
     const { AuthProvider, useAuth } = jest.requireActual('../../client/contexts/AuthContext');
     mockUseAuth.mockImplementation(useAuth);
     mockUseJobFormModal.mockImplementation(useControlledJobFormState);
@@ -751,7 +772,90 @@ describe('Dashboard billing entry integration', () => {
 
     expect(element.querySelector('#applications-heading')).toBeTruthy();
     expect(element.querySelector('[role=alert]')).toBeNull();
-    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+  });
+
+  it.each(['add', 'edit'])('retains the actual %s draft through a pause and clears it on explicit close', (mode) => {
+    mockRenderRealForms = true;
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    const user = { id: 'user-123' };
+    const job = { id: 'job-1', company: 'Original', position: 'Engineer', status: 'applied' };
+    mockUseJobs.mockReturnValue({ ...buildJobsState(null), jobs: [job], allJobs: [job] });
+    const element = renderDashboard();
+    if (mode === 'add') click(findButtonByText(element, 'Add Application'));
+    else act(() => mockLatestJobTableProps.onEdit(job));
+    const field = mode === 'add' ? '#company' : '#edit-company';
+    changeInput(element.querySelector(field), 'Unsaved company');
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector(field)).toBeNull();
+    expect(document.body.style.overflow).toBe('');
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector(field).value).toBe('Unsaved company');
+    click(findButtonByText(element, 'Cancel'));
+    if (mode === 'add') click(findButtonByText(element, 'Add Application'));
+    else act(() => mockLatestJobTableProps.onEdit(job));
+    expect(element.querySelector(field).value).toBe(mode === 'add' ? '' : 'Original');
+  });
+
+  it.each(['anonymous', 'signed_out_local', 'different-account'])(
+    'clears retained drafts and filters after %s, even if the old account returns', (transition) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      const user = { id: 'user-123' };
+      const element = renderDashboard();
+      click(findButtonByText(element, 'Add Application'));
+      changeInput(element.querySelector('#company'), 'Private draft');
+      act(() => mockLatestSidebarProps.onSalaryFilterMinChange(60000));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+
+      mockUseAuth.mockReturnValue(transition === 'different-account'
+        ? { user: { id: 'user-456' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true }
+        : { user: null, loading: false, authStatus: transition, canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      act(() => root.render(React.createElement(Dashboard)));
+
+      expect(element.querySelector('#company')).toBeNull();
+      expect(mockLatestSidebarProps.salaryFilterMin).toBeNull();
+      click(findButtonByText(element, 'Add Application'));
+      expect(element.querySelector('#company').value).toBe('');
+    }
+  );
+
+  it('does not let a pre-pause save callback erase the restored Add draft', async () => {
+    mockRenderRealForms = true;
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    let finishSave;
+    const jobsState = buildJobsState(null);
+    jobsState.addJob.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+    mockUseJobs.mockReturnValue(jobsState);
+    const user = { id: 'user-123' };
+    const element = renderDashboard();
+    click(findButtonByText(element, 'Add Application'));
+    changeInput(element.querySelector('#company'), 'Unsaved company');
+    let pendingSave;
+    act(() => { pendingSave = mockLatestJobFormProps.onSubmit({ company: 'Unsaved company' }); });
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    act(() => root.render(React.createElement(Dashboard)));
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    act(() => root.render(React.createElement(Dashboard)));
+    await act(async () => {
+      finishSave({ success: true });
+      await pendingSave;
+    });
+    expect(element.querySelector('#company').value).toBe('Unsaved company');
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    act(() => root.render(React.createElement(Dashboard)));
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('#company').value).toBe('Unsaved company');
   });
 
   it('renders Dismiss as a non-submitting button and clears the current error', () => {

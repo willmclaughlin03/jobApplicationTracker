@@ -222,6 +222,62 @@ describe('useJobs storage summary refresh', () => {
 
   afterEach(cleanup);
 
+  it.each(['add', 'update', 'delete'])(
+    'ignores a pending %s completion after the private workspace unmounts', async (operation) => {
+      mockApiGet.mockResolvedValue(buildJobsResponse({ jobs: [], storageSummary: null }));
+      const deferred = createDeferred();
+      mockApiPost.mockReturnValue(deferred.promise);
+      mockApiPut.mockReturnValue(deferred.promise);
+      mockApiDelete.mockReturnValue(deferred.promise);
+      await renderUseJobs();
+      const oldHook = latestHook;
+      let pending;
+      act(() => {
+        pending = operation === 'add' ? oldHook.addJob({ company: 'Draft' })
+          : operation === 'update' ? oldHook.updateJob('job-1', { company: 'Draft' })
+            : oldHook.deleteJob('job-1');
+      });
+      act(() => root.render(null));
+      mockApiGet.mockClear();
+      await act(async () => {
+        deferred.resolve(buildApiSuccess([{ id: 'job-1', company: 'Draft' }]));
+        expect(await pending).toEqual({ success: false, stale: true });
+      });
+      expect(mockApiGet).not.toHaveBeenCalled();
+
+      mockApiPost.mockClear();
+      mockApiPut.mockClear();
+      mockApiDelete.mockClear();
+      await oldHook.addJob({ company: 'Blocked' });
+      await oldHook.updateJob('job-1', { company: 'Blocked' });
+      await oldHook.deleteJob('job-1');
+      await oldHook.refreshStorageSummary();
+      await oldHook.refetch();
+      expect(mockApiPost).not.toHaveBeenCalled();
+      expect(mockApiPut).not.toHaveBeenCalled();
+      expect(mockApiDelete).not.toHaveBeenCalled();
+      expect(mockApiGet).not.toHaveBeenCalled();
+    }
+  );
+
+  it('discards pending reads when the private workspace is removed', async () => {
+    const jobs = createDeferred();
+    const storage = createDeferred();
+    mockApiGet.mockImplementation(endpoint => endpoint === '/api' ? jobs.promise : storage.promise);
+    await renderUseJobs();
+    const oldHook = latestHook;
+    let pendingStorage;
+    act(() => { pendingStorage = oldHook.refreshStorageSummary(); });
+    act(() => root.render(null));
+    await act(async () => {
+      jobs.resolve(buildJobsResponse({ jobs: [{ id: 'old-job' }], storageSummary: null }));
+      storage.resolve(buildApiSuccess({ activeCount: 1 }));
+      expect(await pendingStorage).toMatchObject({ success: false, stale: true });
+    });
+    expect(oldHook.allJobs).toEqual([]);
+    expect(oldHook.storageSummary).toBeNull();
+  });
+
   it('clears loading and exposes normalized fetch errors when initial jobs load rejects', async () => {
     mockApiGet.mockRejectedValue({ code: 'FETCH_FAILED' });
 

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import { useAuth } from '../../contexts/AuthContext';
+import { useDashboardState } from '../../contexts/DashboardStateContext';
 import { useJobs } from '../../hooks/useJobs';
 import { useJobFormModal } from '../../hooks/useJobFormModal';
 import JobTable from '../JobTable';
@@ -79,13 +80,13 @@ export default function DashboardPage() {
   const isAddFormActiveRef = useRef(false);
   const shouldRestoreAddFocusRef = useRef(false);
   const deleteInFlightRef = useRef(false);
-  const [statusFilter, setStatusFilter] = useState(null);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResetKey, setSearchResetKey] = useState(0);
-  const [salaryFilterMin, setSalaryFilterMin] = useState(null);
-  const [salaryFilterMax, setSalaryFilterMax] = useState(null);
-  const [selectedDates, setSelectedDates] = useState(new Set());
-  const [filtersExpanded, setFiltersExpanded] = useState(true);
+  const [statusFilter, setStatusFilter] = useDashboardState('statusFilter', null);
+  const [searchQuery, setSearchQuery] = useDashboardState('searchQuery', '');
+  const [searchResetKey, setSearchResetKey] = useDashboardState('searchResetKey', 0);
+  const [salaryFilterMin, setSalaryFilterMin] = useDashboardState('salaryFilterMin', null);
+  const [salaryFilterMax, setSalaryFilterMax] = useDashboardState('salaryFilterMax', null);
+  const [selectedDates, setSelectedDates] = useDashboardState('selectedDates', () => new Set());
+  const [filtersExpanded, setFiltersExpanded] = useDashboardState('filtersExpanded', true);
 
   const handleDateToggle = (dateStr) => {
     setSelectedDates(prev => {

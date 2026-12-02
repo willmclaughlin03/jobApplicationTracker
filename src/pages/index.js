@@ -13,17 +13,18 @@ export async function getServerSideProps({ res }) {
 }
 
 import { useAuth } from '../client/contexts/AuthContext';
+import { DashboardStateProvider } from '../client/contexts/DashboardStateContext';
 import { useRouter } from 'next/router';
 import DashboardPage from '../client/components/dashboard/DashboardPage';
 import HomePage from '../client/components/public/HomePage';
 import PublicPageShell from '../client/components/public/PublicPageShell';
-import Spinner from '../client/components/Spinner';
 
 /**
  * Select the public homepage or private workspace from the resolved session.
- * The existing provider uses user/loading; explicit auth states also honor the
- * in-progress auth contract. Private hooks only mount for an authorized user,
- * and the user key clears workspace state when the account changes.
+ * Every server response and initial hydration shows the public homepage because
+ * this route does not resolve a server session. Verified visitors then enter the
+ * dashboard. An account-keyed owner retains only UI state during unavailable
+ * checks while private hooks unmount; sign-out/account changes discard the owner.
  * @returns {React.ReactElement} Homepage, session status, or authenticated dashboard.
  */
 export default function Home() {
@@ -31,23 +32,12 @@ export default function Home() {
   const router = useRouter();
 
   if (loading || authStatus === 'loading') {
-    return (
-      <PublicPageShell>
-        <div role="status" aria-live="polite" className="flex items-center gap-3 text-base text-dashboard-muted">
-          <Spinner size="sm" className="text-dashboard-accent" />
-          <span>Opening TrackTheApp...</span>
-        </div>
-      </PublicPageShell>
-    );
+    return <HomePage />;
   }
 
   const isAuthenticated = Boolean(user?.id)
     && (authStatus == null || authStatus === 'authenticated')
     && canPerformUserWork !== false;
-
-  if (isAuthenticated) {
-    return <DashboardPage key={user.id} />;
-  }
 
   const isPublicSession = !user
     && (authStatus == null || authStatus === 'anonymous' || authStatus === 'signed_out_local');
@@ -56,7 +46,7 @@ export default function Home() {
     return <HomePage />;
   }
 
-  return (
+  const pausedPage = (
     <PublicPageShell>
       <div role="alert">
         <h1 className="text-2xl font-semibold text-dashboard-text">Your workspace is paused</h1>
@@ -67,4 +57,14 @@ export default function Home() {
       </div>
     </PublicPageShell>
   );
+
+  if (user?.id && (isAuthenticated || authStatus === 'unavailable')) {
+    return (
+      <DashboardStateProvider key={user.id}>
+        {isAuthenticated ? <DashboardPage /> : pausedPage}
+      </DashboardStateProvider>
+    );
+  }
+
+  return pausedPage;
 }

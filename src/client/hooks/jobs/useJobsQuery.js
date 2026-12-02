@@ -1,4 +1,4 @@
-import { useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback } from 'react';
 import { api } from '../../lib/api.js';
 import { normalizeError, ERROR_MESSAGES } from '../../../shared/errors.js';
 
@@ -11,6 +11,18 @@ export function useJobsQuery() {
   const [error, setError] = useState(null);
   const jobsRequestRef = useRef(0);
   const storageSummaryRequestRef = useRef(0);
+  const activeRef = useRef(true);
+
+  // Home unmounts this query owner during auth outages; block retained callbacks
+  // and invalidate pending responses before the same account mounts a new owner.
+  useEffect(() => {
+    activeRef.current = true;
+    return () => {
+      activeRef.current = false;
+      jobsRequestRef.current += 1;
+      storageSummaryRequestRef.current += 1;
+    };
+  }, []);
 
   const clearError = useCallback(() => setError(null), []);
 
@@ -28,6 +40,7 @@ export function useJobsQuery() {
    * @returns {Promise<{ success: boolean, data: Job[]|null, count: number, storageSummary: object|null, error: string|null, stale?: boolean }>}
    */
   const fetchJobs = useCallback(async () => {
+    if (!activeRef.current) return { success: false, stale: true };
     setLoading(true);
     setError(null);
 
@@ -78,6 +91,7 @@ export function useJobsQuery() {
    * @returns {Promise<{ success: boolean, storageSummary: object|null, error: object|null, stale?: boolean }>}
    */
   const refreshStorageSummary = useCallback(async () => {
+    if (!activeRef.current) return { success: false, stale: true };
     const requestId = storageSummaryRequestRef.current + 1;
     storageSummaryRequestRef.current = requestId;
     let response = null;
