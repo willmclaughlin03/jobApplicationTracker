@@ -241,7 +241,9 @@ describe('useJobs storage summary refresh', () => {
       mockApiGet.mockClear();
       await act(async () => {
         deferred.resolve(buildApiSuccess([{ id: 'job-1', company: 'Draft' }]));
-        expect(await pending).toEqual({ success: false, stale: true });
+        expect(await pending).toEqual(operation === 'add'
+          ? { success: false, stale: true, data: { id: 'job-1', company: 'Draft' } }
+          : { success: false, stale: true });
       });
       expect(mockApiGet).not.toHaveBeenCalled();
 

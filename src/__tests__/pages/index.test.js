@@ -29,7 +29,13 @@ const mockUseJobs = jest.fn();
 const mockUseJobFormModal = jest.fn();
 const mockSignOut = jest.fn();
 const mockToggleAddForm = jest.fn();
+const mockApiGet = jest.fn();
+const mockApiPost = jest.fn();
 const originalFetch = global.fetch;
+
+jest.mock('../../client/lib/api.js', () => ({
+  api: { get: (...args) => mockApiGet(...args), post: (...args) => mockApiPost(...args) },
+}));
 
 jest.mock('../../client/lib/supabaseBrowser.js', () => ({
   supabaseBrowser: { auth: { signInWithOAuth: jest.fn() } },
@@ -308,6 +314,7 @@ function buildJobsState(storageSummary) {
     updateJob: jest.fn().mockResolvedValue({ success: true }),
     deleteJob: jest.fn().mockResolvedValue({ success: true }),
     refreshStorageSummary: jest.fn(),
+    refetch: jest.fn(),
     currentPage: 1,
     totalCount: 0,
     totalJobs: 0,
@@ -827,7 +834,126 @@ describe('Dashboard billing entry integration', () => {
     }
   );
 
-  it('does not let a pre-pause save callback erase the restored Add draft', async () => {
+  it.each(['before recovery', 'after recovery'])(
+    'reconciles an Add committed %s without resubmitting the retained draft', async (timing) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+      const committedJob = { id: 'created-job', company: 'Saved company', position: 'Engineer', status: 'applied' };
+      let jobs = [];
+      mockApiGet.mockImplementation(async () => ({ data: { data: { data: jobs, count: jobs.length } }, error: null }));
+      let finishSave;
+      mockApiPost.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+      const user = { id: 'user-123' };
+      const element = renderDashboard();
+      await act(async () => {});
+      click(findButtonByText(element, 'Add Application'));
+      changeInput(element.querySelector('#company'), committedJob.company);
+      changeInput(element.querySelector('#position'), committedJob.position);
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit(committedJob); });
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      const readsBeforeRecovery = mockApiGet.mock.calls.length;
+      if (timing === 'before recovery') {
+        await act(async () => {
+          jobs = [committedJob];
+          finishSave({ data: { data: jobs }, error: null });
+          await pendingSave;
+        });
+        expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRecovery);
+      }
+
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      if (timing === 'after recovery') {
+        expect(mockLatestJobFormProps.saving).toBe(true);
+        act(() => {
+          void mockLatestJobFormProps.onSubmit(committedJob);
+          void mockLatestJobFormProps.onSubmit(committedJob);
+        });
+        expect(mockApiPost).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          jobs = [committedJob];
+          finishSave({ data: { data: jobs }, error: null });
+          await pendingSave;
+        });
+      }
+
+      expect(element.querySelector('#company')).toBeNull();
+      expect(mockLatestJobTableProps.jobs).toEqual([committedJob]);
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+      click(findButtonByText(element, 'Add Application'));
+      expect(element.querySelector('#company').value).toBe('');
+    }
+  );
+
+  it('allows retrying a retained Add after a failed pre-pause request settles', async () => {
+    mockRenderRealForms = true;
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+    mockApiGet.mockResolvedValue({ data: { data: { data: [], count: 0 } }, error: null });
+    let finishSave;
+    mockApiPost.mockReturnValueOnce(new Promise(resolve => { finishSave = resolve; }));
+    const user = { id: 'user-123' };
+    const element = renderDashboard();
+    await act(async () => {});
+    click(findButtonByText(element, 'Add Application'));
+    changeInput(element.querySelector('#company'), 'Retry company');
+    let pendingSave;
+    act(() => { pendingSave = mockLatestJobFormProps.onSubmit({ company: 'Retry company' }); });
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    act(() => root.render(React.createElement(Dashboard)));
+    await act(async () => {
+      finishSave({ data: null, error: 'Unable to add application' });
+      await pendingSave;
+    });
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    await act(async () => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('#company').value).toBe('Retry company');
+    expect(mockLatestJobFormProps.saving).toBe(false);
+    mockApiPost.mockResolvedValueOnce({ data: { data: [{ id: 'retry-job', company: 'Retry company' }] }, error: null });
+    await act(async () => mockLatestJobFormProps.onSubmit({ company: 'Retry company' }));
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(element.querySelector('#company')).toBeNull();
+  });
+
+  it.each(['signed_out_local', 'different-account'])(
+    'discards a pending Add after %s without affecting a new draft', async (transition) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      let finishSave;
+      const jobsState = buildJobsState(null);
+      jobsState.addJob.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+      mockUseJobs.mockReturnValue(jobsState);
+      const element = renderDashboard();
+      click(findButtonByText(element, 'Add Application'));
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit({ company: 'Old account' }); });
+      mockUseAuth.mockReturnValue(transition === 'different-account'
+        ? { user: { id: 'user-456' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true }
+        : { user: null, loading: false, authStatus: transition, canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      if (transition === 'signed_out_local') {
+        mockUseAuth.mockReturnValue({ user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+        act(() => root.render(React.createElement(Dashboard)));
+      }
+      click(findButtonByText(element, 'Add Application'));
+      changeInput(element.querySelector('#company'), 'New draft');
+      expect(mockLatestJobFormProps.saving).toBe(false);
+      await act(async () => {
+        finishSave({ success: false, stale: true, data: { id: 'old-job', company: 'Old account' } });
+        await pendingSave;
+      });
+      expect(element.querySelector('#company').value).toBe('New draft');
+      expect(jobsState.refetch).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not let a pre-pause save callback erase a replacement Add draft', async () => {
     mockRenderRealForms = true;
     mockUseJobFormModal.mockImplementation(useControlledJobFormState);
     let finishSave;
@@ -845,17 +971,20 @@ describe('Dashboard billing entry integration', () => {
     act(() => root.render(React.createElement(Dashboard)));
     mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
     act(() => root.render(React.createElement(Dashboard)));
+    click(findButtonByText(element.querySelector('form'), 'Cancel'));
+    click(findButtonByText(element, 'Add Application'));
+    changeInput(element.querySelector('#company'), 'Replacement company');
     await act(async () => {
-      finishSave({ success: true });
+      finishSave({ success: false, stale: true, data: { id: 'saved-job', company: 'Unsaved company' } });
       await pendingSave;
     });
-    expect(element.querySelector('#company').value).toBe('Unsaved company');
+    expect(element.querySelector('#company').value).toBe('Replacement company');
 
     mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
     act(() => root.render(React.createElement(Dashboard)));
     mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
     act(() => root.render(React.createElement(Dashboard)));
-    expect(element.querySelector('#company').value).toBe('Unsaved company');
+    expect(element.querySelector('#company').value).toBe('Replacement company');
   });
 
   it('renders Dismiss as a non-submitting button and clears the current error', () => {
@@ -1247,7 +1376,7 @@ describe('Dashboard billing entry integration', () => {
     expect(jobsState.addJob).toHaveBeenCalledWith({ company: 'Acme', position: 'Engineer' });
     expect(element.querySelector('[data-testid=job-form]')).toBeNull();
     expect(document.activeElement).toBe(addTrigger);
-    expect(mockLatestJobFormProps.saving).toBe(false);
+    expect(addTrigger.disabled).toBe(false);
   });
 
   it('keeps focus in Edit when an active save settles after Add cancellation', () => {

@@ -236,7 +236,10 @@ export function useJobs(userId, statusFilter = null, searchQuery = '', salaryMin
     try {
       const result = await executeAddJob(jobData);
       if (!activeRef.current || generation !== generationRef.current) {
-        return { success: false, stale: true };
+        // A committed Add belongs to its retained draft even after a pause.
+        // Keep ordinary success callbacks suppressed; only its live form owner
+        // may reconcile this row without issuing another POST.
+        return { success: false, stale: true, data: result.success ? result.data : null };
       }
 
       if (result.success && result.data) {
