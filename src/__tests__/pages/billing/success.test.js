@@ -1,8 +1,8 @@
 /**
- * Tests for the billing success page rejected-poll handling
+ * Tests for billing success page polling and session authority
  *
- * Purpose: Verify a rejected checkout-status poll settles the page into a
- * terminal error state instead of leaving the UI in the continuing poll flow.
+ * Purpose: Verify checkout-status outcomes and ensure uncertain sessions pause
+ * polling and hide billing results until session authority is restored.
  *
  * Connects to:
  * - src/pages/billing/success.js
@@ -195,6 +195,219 @@ describe('BillingSuccessPage', () => {
     await advanceTimersAndFlush(60000);
 
     expect(mockApiPost).toHaveBeenCalledTimes(2);
+  });
+
+  /** A retained identity must not authorize polling or expose billing outcomes. */
+  it.each([null, { id: 'user-123' }])('shows the unavailable shell without polling or redirecting for user %p', async (user) => {
+    mockUseAuth.mockReturnValue({
+      user,
+      loading: false,
+      authStatus: 'unavailable',
+      canPerformUserWork: false,
+    });
+
+    const el = await renderBillingSuccessPage();
+
+    expect(el.querySelector('[role="alert"]')?.textContent).toContain('Session temporarily unavailable');
+    expect(el.textContent).not.toContain('Finalizing billing');
+    expect(el.textContent).not.toContain('Premium access is active');
+    expect(el.textContent).not.toContain('Refresh status');
+    await advanceTimersAndFlush(60000);
+
+    expect(mockApiPost).not.toHaveBeenCalled();
+    expect(mockRouter.push).not.toHaveBeenCalled();
+  });
+
+  /** Either explicit authority signal must be able to block a retained identity. */
+  it.each([
+    { authStatus: 'unavailable' },
+    { authStatus: 'authenticated', canPerformUserWork: false },
+  ])('blocks polling when session authority denies work: %p', async (authority) => {
+    mockUseAuth.mockReturnValue({ user: { id: 'user-123' }, loading: false, ...authority });
+    const el = await renderBillingSuccessPage();
+
+    expect(el.textContent).toContain('Session temporarily unavailable');
+    expect(mockApiPost).not.toHaveBeenCalled();
+    expect(mockRouter.push).not.toHaveBeenCalled();
+  });
+
+  /** The legacy provider and explicit signed-out states retain their login redirect. */
+  it.each([undefined, 'anonymous', 'signed_out_local'])('redirects confirmed signed-out state %p without polling', async (authStatus) => {
+    mockUseAuth.mockReturnValue({ user: null, loading: false, authStatus });
+    await renderBillingSuccessPage();
+
+    expect(mockApiPost).not.toHaveBeenCalled();
+    expect(mockRouter.push).toHaveBeenCalledWith('/login');
+  });
+
+  /** Reusing the same user object must still clean up retries when authority changes. */
+  it('stops scheduled polling and resumes only after the session is authenticated again', async () => {
+    const user = { id: 'user-123' };
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    mockApiPost.mockResolvedValue({ data: { data: { state: 'pending' } } });
+    const el = await renderBillingSuccessPage();
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(el.textContent).toContain('Session temporarily unavailable');
+    await advanceTimersAndFlush(60000);
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'loading', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(el.textContent).toContain('Loading...');
+    await advanceTimersAndFlush(60000);
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+    mockApiPost.mockResolvedValue({ data: { data: { state: 'active' } } });
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(el.textContent).toContain('Premium access is active');
+    expect(mockRouter.push).not.toHaveBeenCalled();
+  });
+
+  /** Auth recovery preserves Retry-After, including repeated outages during the wait. */
+  it('waits for the remaining cooldown before resuming polling after auth recovery', async () => {
+    const user = { id: 'user-123' };
+    const authenticated = { user, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    const unavailable = { ...authenticated, authStatus: 'unavailable', canPerformUserWork: false };
+    let resolveRecoveryPoll;
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockResolvedValueOnce({
+        data: { error: 'RATE_LIMIT_EXCEEDED' },
+        meta: { status: 429, retryAfterSeconds: 5 },
+      })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveRecoveryPoll = resolve; }));
+    const el = await renderBillingSuccessPage();
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 5s');
+
+    mockUseAuth.mockReturnValue(unavailable);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await advanceTimersAndFlush(1000);
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 4s');
+    expect(el.querySelector('button').disabled).toBe(true);
+    await act(async () => el.querySelector('button').click());
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 3s');
+
+    mockUseAuth.mockReturnValue(unavailable);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await advanceTimersAndFlush(1000);
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 2s');
+    await advanceTimersAndFlush(1999);
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+    await advanceTimersAndFlush(1);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(el.querySelector('button').disabled).toBe(true);
+    await act(async () => el.querySelector('button').click());
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    await act(async () => resolveRecoveryPoll({ data: { data: { state: 'active' } } }));
+    expect(el.textContent).toContain('Premium access is active');
+    await advanceTimersAndFlush(60000);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+  });
+
+  /** Expiry while auth is unavailable permits one request only after successful recovery. */
+  it('resumes immediately when auth recovers after the cooldown expires', async () => {
+    const user = { id: 'user-123' };
+    const authenticated = { user, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockResolvedValueOnce({
+        data: { error: 'RATE_LIMIT_EXCEEDED' },
+        meta: { status: 429, retryAfterSeconds: 5 },
+      })
+      .mockResolvedValueOnce({ data: { data: { state: 'active' } } });
+    const el = await renderBillingSuccessPage();
+    mockUseAuth.mockReturnValue({ ...authenticated, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await advanceTimersAndFlush(6000);
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(el.textContent).toContain('Premium access is active');
+  });
+
+  /** Leaving the page cancels a recovery request waiting for the existing cooldown. */
+  it('cancels deferred cooldown recovery when the page unmounts', async () => {
+    const user = { id: 'user-123' };
+    const authenticated = { user, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost.mockResolvedValue({
+      data: { error: 'RATE_LIMIT_EXCEEDED' },
+      meta: { status: 429, retryAfterSeconds: 5 },
+    });
+    await renderBillingSuccessPage();
+    mockUseAuth.mockReturnValue({ ...authenticated, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    cleanup();
+    await advanceTimersAndFlush(6000);
+
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+  });
+
+  /** A normal rate-limit response remains a manual retry after its countdown expires. */
+  it('does not add automatic retries when the cooldown expires without auth recovery', async () => {
+    mockApiPost.mockResolvedValue({
+      data: { error: 'RATE_LIMIT_EXCEEDED' },
+      meta: { status: 429, retryAfterSeconds: 2 },
+    });
+    const el = await renderBillingSuccessPage();
+    await advanceTimersAndFlush(1000);
+    await advanceTimersAndFlush(1000);
+
+    expect(el.querySelector('button').textContent).toBe('Refresh status');
+    expect(el.querySelector('button').disabled).toBe(false);
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+  });
+
+  /** Late requests from the paused run cannot replace the recovery UI or add retries. */
+  it('ignores an in-flight poll that completes after session authority becomes unavailable', async () => {
+    const user = { id: 'user-123' };
+    let resolvePoll;
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    mockApiPost.mockImplementationOnce(() => new Promise((resolve) => { resolvePoll = resolve; }));
+    const el = await renderBillingSuccessPage();
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await act(async () => resolvePoll({ data: { data: { state: 'pending' } } }));
+    await advanceTimersAndFlush(60000);
+
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
+    expect(el.textContent).toContain('Session temporarily unavailable');
+    expect(el.textContent).not.toContain('Finalizing billing');
+  });
+
+  /** A completed checkout does not override a later loss of session authority. */
+  it('hides confirmed access when the retained user loses session authority', async () => {
+    const user = { id: 'user-123' };
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    mockApiPost.mockResolvedValue({ data: { data: { state: 'active' } } });
+    const el = await renderBillingSuccessPage();
+    expect(el.textContent).toContain('Premium access is active');
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+
+    expect(el.textContent).toContain('Session temporarily unavailable');
+    expect(el.textContent).not.toContain('Premium access is active');
+    expect(mockApiPost).toHaveBeenCalledTimes(1);
   });
 
   it('shows a terminal error without polling when the checkout session id is missing', async () => {
