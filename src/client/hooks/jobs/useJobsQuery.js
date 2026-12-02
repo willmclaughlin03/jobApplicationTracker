@@ -158,8 +158,12 @@ export function useJobsQuery() {
     return true;
   }, []);
 
+  /**
+   * Insert the created job only if no completed list read already contains its ID.
+   * Preserve the existing rows and their order when a delayed POST arrives.
+   */
   const prependJob = useCallback((job) => {
-    setJobs(prev => [job, ...prev]);
+    setJobs(prev => prev.some(existingJob => existingJob.id === job.id) ? prev : [job, ...prev]);
   }, []);
 
   const updateJobInList = useCallback((id, updates) => {

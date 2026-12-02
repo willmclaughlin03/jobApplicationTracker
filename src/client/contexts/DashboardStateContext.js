@@ -3,6 +3,30 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState } f
 const DashboardStateContext = createContext(null);
 
 /**
+ * Share one list read and snapshot the submissions it can reconcile at startup.
+ * callback applies rows through useJobsQuery's success/staleness guards; only a
+ * successful read for the active list clears its batch from jobsRefresh.pending.
+ * @returns {Promise<object>} The query result, including stale/error outcomes.
+ */
+function readDashboardJobs(jobsRefresh, callback) {
+  const submissions = [...jobsRefresh.pending];
+  const read = { callback, promise: null };
+  jobsRefresh.read = read;
+  read.promise = Promise.resolve(callback()).then(result => {
+    if (callback === jobsRefresh.callback && result?.success && !result.stale) {
+      for (const submission of submissions) {
+        jobsRefresh.reconciled.add(submission);
+        jobsRefresh.pending.delete(submission);
+      }
+    }
+    return result;
+  }).finally(() => {
+    if (jobsRefresh.read === read) jobsRefresh.read = null;
+  });
+  return read.promise;
+}
+
+/**
  * Serialize reads for an account's pending Adds until each batch is applied.
  * jobsRefresh holds the active list callback and submission identities. Reads
  * discarded by a concurrent mutation retry; query errors stop automatic reads,
@@ -14,14 +38,11 @@ async function refreshPendingAdds(jobsRefresh) {
   try {
     while (jobsRefresh.callback && jobsRefresh.pending.size > 0) {
       const callback = jobsRefresh.callback;
-      const submissions = [...jobsRefresh.pending];
-      const result = await callback();
+      const result = await (jobsRefresh.read?.callback === callback
+        ? jobsRefresh.read.promise
+        : readDashboardJobs(jobsRefresh, callback));
       if (callback !== jobsRefresh.callback || result?.stale) continue;
       if (!result?.success) return;
-      for (const submission of submissions) {
-        jobsRefresh.reconciled.add(submission);
-        jobsRefresh.pending.delete(submission);
-      }
     }
   } finally {
     jobsRefresh.running = false;
@@ -36,7 +57,7 @@ async function refreshPendingAdds(jobsRefresh) {
 export function DashboardStateProvider({ children }) {
   const owner = useRef({
     values: new Map(),
-    jobsRefresh: { callback: null, reconciled: new WeakSet(), pending: new Set(), running: false },
+    jobsRefresh: { callback: null, read: null, reconciled: new WeakSet(), pending: new Set(), running: false },
   });
   // A pause keeps this owner mounted; leaving the account erases its saved values.
   useEffect(() => {
@@ -44,6 +65,19 @@ export function DashboardStateProvider({ children }) {
     return () => retainedValues.clear();
   }, []);
   return <DashboardStateContext.Provider value={owner.current}>{children}</DashboardStateContext.Provider>;
+}
+
+/**
+ * Let useJobs' mount read also recover submissions queued during an auth pause.
+ * refetch keeps standalone hooks working without a retained account provider;
+ * the page registers the active callback before the asynchronous read settles.
+ * @returns {Function} Starts a mount read shared with pending-Add recovery.
+ */
+export function useDashboardJobsMountRead(refetch) {
+  const owner = useContext(DashboardStateContext);
+  return useCallback(() => owner
+    ? readDashboardJobs(owner.jobsRefresh, refetch)
+    : refetch(), [owner, refetch]);
 }
 
 /**
@@ -56,7 +90,7 @@ export function DashboardStateProvider({ children }) {
  */
 export function useDashboardJobsRefresh(refetch) {
   const owner = useContext(DashboardStateContext);
-  const localRefresh = useRef({ callback: null, reconciled: new WeakSet(), pending: new Set(), running: false });
+  const localRefresh = useRef({ callback: null, read: null, reconciled: new WeakSet(), pending: new Set(), running: false });
   const jobsRefresh = owner?.jobsRefresh ?? localRefresh.current;
 
   useEffect(() => {

@@ -924,7 +924,7 @@ describe('Dashboard billing entry integration', () => {
 
       mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
       await act(async () => root.render(React.createElement(Dashboard)));
-      expect(mockApiGet).toHaveBeenCalledTimes(readsWhilePaused + (timing === 'before recovery' ? 2 : 1));
+      expect(mockApiGet).toHaveBeenCalledTimes(readsWhilePaused + 1);
       click(findButtonByText(element, 'Add Application'));
       changeInput(element.querySelector('#company'), 'Replacement company');
       if (timing === 'after recovery') {

@@ -2,6 +2,7 @@ import { useEffect, useCallback, useMemo, useRef } from 'react';
 import { usePagination } from './usePagination.js';
 import { useJobsQuery, useAddJob, useUpdateJob, useDeleteJob } from './jobs/index.js';
 import { filterJobs } from '../lib/filterJobs.js';
+import { useDashboardJobsMountRead } from '../contexts/DashboardStateContext.js';
 
 const PAGE_SIZE = 10;
 const EMPTY_COUNTS = { applied: 0, interviewing: 0, offered: 0, rejected: 0, accepted: 0 };
@@ -50,17 +51,18 @@ export function useJobs(userId, statusFilter = null, searchQuery = '', salaryMin
   const deleteMutationInFlightRef = useRef(false);
   const activeRef = useRef(Boolean(userId));
   const generationRef = useRef(0);
+  const fetchJobsOnMount = useDashboardJobsMountRead(fetchJobs);
 
   // Home unmounts private work on an auth pause. Invalidate its continuations so
   // an old mutation cannot refresh storage or close a restored same-account draft.
   useEffect(() => {
     activeRef.current = Boolean(userId);
-    if (userId) fetchJobs();
+    if (userId) void fetchJobsOnMount();
     return () => {
       activeRef.current = false;
       generationRef.current += 1;
     };
-  }, [userId, fetchJobs]);
+  }, [userId, fetchJobsOnMount]);
 
   // Full filter including selected dates: drives the job table and pagination
   const filteredJobs = useMemo(

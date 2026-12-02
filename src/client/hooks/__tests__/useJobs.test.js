@@ -436,6 +436,35 @@ describe('useJobs storage summary refresh', () => {
     expect(mockApiGet.mock.calls.filter(([endpoint]) => endpoint === '/api/storage/status')).toHaveLength(0);
   });
 
+  it.each([true, false])('keeps a delayed Add unique when a list read includes it: %s', async (included) => {
+    const initialJob = { id: 'job-1', company: 'Acme', status: 'applied' };
+    const createdJob = { id: 'job-2', company: 'Beta', status: 'applied' };
+    const savedJob = { ...createdJob, company: 'Latest server value' };
+    const submission = createDeferred();
+    mockApiGet.mockResolvedValue(buildJobsResponse({ jobs: [initialJob], storageSummary: null }));
+    mockApiPost.mockReturnValue(submission.promise);
+    await renderUseJobs();
+
+    let pendingAdd;
+    act(() => { pendingAdd = latestHook.addJob(createdJob); });
+    mockApiGet.mockResolvedValueOnce(buildJobsResponse({
+      jobs: included ? [initialJob, savedJob] : [initialJob],
+      storageSummary: null,
+    }));
+    await act(async () => { await latestHook.refetch(); });
+    const jobsBeforeCompletion = latestHook.allJobs;
+
+    await act(async () => {
+      submission.resolve(buildApiSuccess([createdJob], { storageSummary: { activeCount: 2 } }));
+      await pendingAdd;
+    });
+
+    expect(latestHook.allJobs).toEqual(included ? [initialJob, savedJob] : [createdJob, initialJob]);
+    if (included) expect(latestHook.allJobs).toBe(jobsBeforeCompletion);
+    expect(latestHook.totalJobs).toBe(2);
+    expect(latestHook.statusCounts.applied).toBe(2);
+  });
+
   it('uses delete response storage summary without an extra status refresh', async () => {
     const initialJob = { id: 'job-1', company: 'Acme', position: 'Engineer', status: 'applied' };
     const deleteStorageSummary = {

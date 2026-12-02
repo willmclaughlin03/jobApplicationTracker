@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-01` - `Duplicate Add rows and competing recovery reads`: A delayed POST could prepend a job already returned by a list read, while pending recovery launched a second read that superseded the mount fetch. Fix: preserve the current list when the job ID exists and share the mount read with a snapshot of pending submissions. Reconcile only successful active reads, retry superseded reads, and fetch again for later submissions. Regression tests reproduce both issues; all 98 focused tests, targeted ESLint, and whitespace checks pass.
+
 - `2026-12-01` - `Concurrent Adds could invalidate the only reconciliation read`: Submissions were marked reconciled before their read applied, so another successful Add could discard that read and leave an earlier committed row missing. Fix: serialize pending reconciliation batches, retry stale reads through the active account list, and mark submissions complete only after success. Cover one/multiple stale Adds, pause recovery, sign-out/account isolation, and fetch-error retry boundaries. All 101 focused tests, targeted ESLint, and whitespace checks pass.
 
 - `2026-12-01` - `Canceled Adds could disappear from the recovered list`: A canceled save completing after the replacement dashboard's initial fetch had no active form observer, and the old page's mount guard skipped reconciliation. Fix: register the current list refresh with the account owner and refresh once per stale committed submission, even from an unmounted page. Cover completion before/after recovery and duplicate observers; existing draft and account-isolation regressions remain green. All 95 focused tests, targeted ESLint, and whitespace checks pass.
