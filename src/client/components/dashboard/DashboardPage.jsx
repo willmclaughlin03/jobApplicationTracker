@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import { useAuth } from '../../contexts/AuthContext';
-import { useDashboardState } from '../../contexts/DashboardStateContext';
+import { useDashboardJobsRefresh, useDashboardState } from '../../contexts/DashboardStateContext';
 import { useJobs } from '../../hooks/useJobs';
 import { useJobFormModal } from '../../hooks/useJobFormModal';
 import JobTable from '../JobTable';
@@ -80,13 +80,6 @@ export default function DashboardPage() {
   const isAddFormActiveRef = useRef(false);
   const shouldRestoreAddFocusRef = useRef(false);
   const deleteInFlightRef = useRef(false);
-  const pageMountedRef = useRef(false);
-
-  /** Keep list reconciliation eligible until this page unmounts, even after form cancellation. */
-  useEffect(() => {
-    pageMountedRef.current = true;
-    return () => { pageMountedRef.current = false; };
-  }, []);
 
   const [statusFilter, setStatusFilter] = useDashboardState('statusFilter', null);
   const [searchQuery, setSearchQuery] = useDashboardState('searchQuery', '');
@@ -131,6 +124,7 @@ export default function DashboardPage() {
     pageSize,
     goToPage,
   } = useJobs(user?.id, statusFilter, searchQuery, salaryFilterMin, salaryFilterMax, selectedDates);
+  const refreshJobsForSubmission = useDashboardJobsRefresh(refetch);
 
   const archivedCount = getStorageCount(storageSummary?.lockedCount);
   const dashboardBillingEntryLoading = loading && !storageSummary;
@@ -160,13 +154,13 @@ export default function DashboardPage() {
   } = useJobFormModal();
   const saving = mutationSaving || Boolean(addSubmission);
 
-  // A detached form must not hide a committed row from the still-mounted page.
+  // A detached form must not hide a committed row from this account's active list.
   // Only the active submission owner may close or clear the current form.
   useEffect(() => {
     if (!addSubmission) return undefined;
     let active = true;
     addSubmission.promise.then(result => {
-      if (pageMountedRef.current && result.stale && result.data) void refetch();
+      if (result.stale && result.data) refreshJobsForSubmission(addSubmission);
       if (!active) return;
       if (result.success || (result.stale && result.data)) {
         shouldRestoreAddFocusRef.current = isAddFormActiveRef.current;
@@ -176,7 +170,7 @@ export default function DashboardPage() {
       }
     });
     return () => { active = false; };
-  }, [addSubmission, clearAddSubmission, closeAddForm, refetch]);
+  }, [addSubmission, clearAddSubmission, closeAddForm, refreshJobsForSubmission]);
 
   const hasCompetingFocusOwner = Boolean(
     editingJob

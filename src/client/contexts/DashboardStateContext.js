@@ -8,13 +8,43 @@ const DashboardStateContext = createContext(null);
  * to browser storage or shared across accounts. Children may be the paused shell.
  */
 export function DashboardStateProvider({ children }) {
-  const values = useRef(new Map());
+  const owner = useRef({
+    values: new Map(),
+    jobsRefresh: { callback: null, reconciled: new WeakSet() },
+  });
   // A pause keeps this owner mounted; leaving the account erases its saved values.
   useEffect(() => {
-    const retainedValues = values.current;
+    const retainedValues = owner.current.values;
     return () => retainedValues.clear();
   }, []);
-  return <DashboardStateContext.Provider value={values.current}>{children}</DashboardStateContext.Provider>;
+  return <DashboardStateContext.Provider value={owner.current}>{children}</DashboardStateContext.Provider>;
+}
+
+/**
+ * Route late Add completions to this account's currently mounted job list.
+ * Register refetch only while private work is mounted; old pages may request a
+ * refresh for a submission, but multiple observers of that submission refresh
+ * once. The account owner is discarded on sign-out or account change.
+ * @param {Function} refetch - The mounted list's existing fetch callback.
+ * @returns {Function} Refreshes the active list once for the supplied submission.
+ */
+export function useDashboardJobsRefresh(refetch) {
+  const owner = useContext(DashboardStateContext);
+  const localRefresh = useRef({ callback: null, reconciled: new WeakSet() });
+  const jobsRefresh = owner?.jobsRefresh ?? localRefresh.current;
+
+  useEffect(() => {
+    jobsRefresh.callback = refetch;
+    return () => {
+      if (jobsRefresh.callback === refetch) jobsRefresh.callback = null;
+    };
+  }, [jobsRefresh, refetch]);
+
+  return useCallback((submission) => {
+    if (!jobsRefresh.callback || jobsRefresh.reconciled.has(submission)) return;
+    jobsRefresh.reconciled.add(submission);
+    void jobsRefresh.callback();
+  }, [jobsRefresh]);
 }
 
 /**
@@ -26,7 +56,7 @@ export function DashboardStateProvider({ children }) {
  * @returns {Array} Current value and stable setter.
  */
 export function useDashboardState(key, initialValue) {
-  const values = useContext(DashboardStateContext);
+  const values = useContext(DashboardStateContext)?.values;
   const [value, setValue] = useState(() => values?.has(key)
     ? values.get(key)
     : typeof initialValue === 'function' ? initialValue() : initialValue);
@@ -56,7 +86,7 @@ export function useDashboardState(key, initialValue) {
  * @returns {Function} Removes the supplied draft names from this account's store.
  */
 export function useClearDashboardState() {
-  const values = useContext(DashboardStateContext);
+  const values = useContext(DashboardStateContext)?.values;
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;

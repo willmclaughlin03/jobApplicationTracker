@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-01` - `Active list refresh after dashboard replacement`: Route stale committed Add results through the account owner's active list callback, including canceled submissions whose original page unmounted. Deduplicate refreshes across submission observers while preserving replacement drafts, auth pauses, and account isolation. All 95 tests across four focused suites, targeted ESLint, and whitespace checks pass.
+
 - `2026-12-01` - `Canceled Add list reconciliation`: Track dashboard mount state separately from submission ownership so a stale committed Add refreshes the mounted list after cancellation. Preserve replacement drafts and suppress reads after unmount. The regression reproduces before correction; all 82 page/job-hook tests, targeted ESLint, and whitespace checks pass.
 
 - `2026-12-01` - `Retained Add submission recovery`: Keep one pending Add promise with its account-owned draft across auth pauses, block repeat submission, and reconcile the committed row only from the live form owner after recovery. Release failed submissions for retry and detach completed callbacks from canceled/replaced drafts or changed accounts. All 117 tests across five focused suites, targeted ESLint, and whitespace checks pass.

@@ -875,11 +875,13 @@ describe('Dashboard billing entry integration', () => {
           void mockLatestJobFormProps.onSubmit(committedJob);
         });
         expect(mockApiPost).toHaveBeenCalledTimes(1);
+        const readsBeforeCompletion = mockApiGet.mock.calls.length;
         await act(async () => {
           jobs = [committedJob];
           finishSave({ data: { data: jobs }, error: null });
           await pendingSave;
         });
+        expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeCompletion + 1);
       }
 
       expect(element.querySelector('#company')).toBeNull();
@@ -887,6 +889,58 @@ describe('Dashboard billing entry integration', () => {
       expect(mockApiPost).toHaveBeenCalledTimes(1);
       click(findButtonByText(element, 'Add Application'));
       expect(element.querySelector('#company').value).toBe('');
+    }
+  );
+
+  it.each(['before recovery', 'after recovery'])(
+    'refreshes a canceled Add committed %s on the replacement page', async (timing) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+      const committedJob = { id: 'canceled-job', company: 'Saved company', position: 'Engineer', status: 'applied' };
+      let jobs = [];
+      mockApiGet.mockImplementation(async () => ({ data: { data: { data: jobs, count: jobs.length } }, error: null }));
+      let finishSave;
+      mockApiPost.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+      const user = { id: 'user-123' };
+      const element = renderDashboard();
+      await act(async () => {});
+      click(findButtonByText(element, 'Add Application'));
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit(committedJob); });
+      click(findButtonByText(element.querySelector('form'), 'Cancel'));
+
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      const readsWhilePaused = mockApiGet.mock.calls.length;
+      if (timing === 'before recovery') {
+        await act(async () => {
+          jobs = [committedJob];
+          finishSave({ data: { data: jobs }, error: null });
+          await pendingSave;
+        });
+        expect(mockApiGet).toHaveBeenCalledTimes(readsWhilePaused);
+      }
+
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      expect(mockApiGet).toHaveBeenCalledTimes(readsWhilePaused + 1);
+      click(findButtonByText(element, 'Add Application'));
+      changeInput(element.querySelector('#company'), 'Replacement company');
+      if (timing === 'after recovery') {
+        expect(element.textContent).toContain('No job applications yet.');
+        const readsBeforeCompletion = mockApiGet.mock.calls.length;
+        await act(async () => {
+          jobs = [committedJob];
+          finishSave({ data: { data: jobs }, error: null });
+          await pendingSave;
+        });
+        expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeCompletion + 1);
+      }
+
+      expect(mockLatestJobTableProps.jobs).toEqual([committedJob]);
+      expect(element.querySelector('#company').value).toBe('Replacement company');
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
     }
   );
 
