@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-02` - `Post-failure Add recovery requests were stranded`: A submission queued after a replacement read failed hit the running guard while the old read was still pending, then received no recovery read when that runner exited. Fix: record the request's failure version and hand off to a new runner only for requests made after the latest failure. Regression coverage checks successful recovery, duplicate callbacks, and stopping on another failure. All 101 focused tests, targeted ESLint, and whitespace checks pass.
+
 - `2026-12-02` - `Older Add recovery retried a failed replacement mount`: When the replacement read failed before an older read settled, the old runner resumed after the shared read cleared and issued an extra request. Fix: increment a shared failure version for active non-stale failures and stop recovery loops started before that version. Regression coverage checks both completion orders, no extra request, retained error state, and successful explicit retry. All 99 focused tests, targeted ESLint, and whitespace checks pass.
 
 - `2026-12-01` - `Duplicate Add rows and competing recovery reads`: A delayed POST could prepend a job already returned by a list read, while pending recovery launched a second read that superseded the mount fetch. Fix: preserve the current list when the job ID exists and share the mount read with a snapshot of pending submissions. Reconcile only successful active reads, retry superseded reads, and fetch again for later submissions. Regression tests reproduce both issues; all 98 focused tests, targeted ESLint, and whitespace checks pass.

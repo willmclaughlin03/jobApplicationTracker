@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-02` - `Resume Add recovery for post-failure submissions`: Remember the failure version of each recovery request so submissions queued after a replacement read fails start a fresh runner when the superseded runner exits. Preserve the failure guard and coalesce duplicate callbacks. Both new regression cases fail before the fix; all 101 tests across three focused suites, targeted ESLint, and whitespace checks pass.
+
 - `2026-12-02` - `Stop superseded recovery after mount failures`: Record active list-read failures so an older pending-Add recovery runner cannot restart automatic reads after a replacement mount fails. Cover both read-completion orders and preserve explicit retry. The new regression fails before the fix; all 99 tests across three focused suites, targeted ESLint, and whitespace checks pass.
 
 - `2026-12-01` - `Shared mount and Add recovery reads`: Reuse the dashboard mount read for submissions already pending at startup, retain stale/failed batches, and follow up for submissions arriving during the read. Make delayed Add insertion idempotent by job ID while preserving existing rows and order. All 98 tests across three focused suites, targeted ESLint, and whitespace checks pass.

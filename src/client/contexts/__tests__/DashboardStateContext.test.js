@@ -179,3 +179,51 @@ it.each(['before', 'after'])('stops recovery when the replacement mount fails %s
   expect(jobs.allJobs).toEqual([savedJob]);
   expect(mockApiGet).toHaveBeenCalledTimes(4);
 });
+
+/** A post-failure submission must survive the old runner and share one fresh recovery read. */
+it.each([true, false])('hands off submissions queued after replacement failure, with recovery success: %s', async (recoverySucceeds) => {
+  await renderWorkspace();
+  await renderWorkspace(false);
+  const firstSubmission = {};
+  queueSubmission(firstSubmission);
+  const oldRead = deferred();
+  const replacementRead = deferred();
+  const recoveryRead = deferred();
+  mockApiGet.mockReturnValueOnce(oldRead.promise)
+    .mockReturnValueOnce(replacementRead.promise)
+    .mockReturnValueOnce(recoveryRead.promise);
+  await renderWorkspace();
+  await renderWorkspace(false);
+  await renderWorkspace();
+
+  await act(async () => { replacementRead.resolve({ error: { code: 'FETCH_FAILED' } }); });
+  expect(jobs.error).toBeTruthy();
+  const laterSubmission = {};
+  await act(async () => {
+    queueSubmission(laterSubmission);
+    queueSubmission(laterSubmission);
+  });
+  expect(mockApiGet).toHaveBeenCalledTimes(3);
+
+  await act(async () => { oldRead.resolve(jobsResponse([savedJob])); });
+  expect(mockApiGet).toHaveBeenCalledTimes(4);
+  expect(jobs.allJobs).toEqual([]);
+
+  const laterJob = { ...savedJob, id: 'later-job' };
+  await act(async () => {
+    recoveryRead.resolve(recoverySucceeds
+      ? jobsResponse([laterJob, savedJob])
+      : { error: { code: 'FETCH_FAILED' } });
+  });
+  if (recoverySucceeds) {
+    expect(jobs.allJobs).toEqual([laterJob, savedJob]);
+    await act(async () => {
+      queueSubmission(firstSubmission);
+      queueSubmission(laterSubmission);
+    });
+  } else {
+    expect(jobs.allJobs).toEqual([]);
+    expect(jobs.error).toBeTruthy();
+  }
+  expect(mockApiGet).toHaveBeenCalledTimes(4);
+});
