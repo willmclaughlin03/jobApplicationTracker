@@ -14,6 +14,22 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-02` - `Resume Add recovery for post-failure submissions`: Remember the failure version of each recovery request so submissions queued after a replacement read fails start a fresh runner when the superseded runner exits. Preserve the failure guard and coalesce duplicate callbacks. Both new regression cases fail before the fix; all 101 tests across three focused suites, targeted ESLint, and whitespace checks pass.
+
+- `2026-12-02` - `Stop superseded recovery after mount failures`: Record active list-read failures so an older pending-Add recovery runner cannot restart automatic reads after a replacement mount fails. Cover both read-completion orders and preserve explicit retry. The new regression fails before the fix; all 99 tests across three focused suites, targeted ESLint, and whitespace checks pass.
+
+- `2026-12-01` - `Shared mount and Add recovery reads`: Reuse the dashboard mount read for submissions already pending at startup, retain stale/failed batches, and follow up for submissions arriving during the read. Make delayed Add insertion idempotent by job ID while preserving existing rows and order. All 98 tests across three focused suites, targeted ESLint, and whitespace checks pass.
+
+- `2026-12-01` - `Concurrent Add reconciliation recovery`: Keep committed submissions pending until their list read succeeds, share reconciliation reads, and retry reads discarded by concurrent mutations. Preserve pending work through same-account auth pauses, discard it on account changes, and stop automatic reads on fetch errors. All 101 tests across four focused suites, targeted ESLint, and whitespace checks pass.
+
+- `2026-12-01` - `Active list refresh after dashboard replacement`: Route stale committed Add results through the account owner's active list callback, including canceled submissions whose original page unmounted. Deduplicate refreshes across submission observers while preserving replacement drafts, auth pauses, and account isolation. All 95 tests across four focused suites, targeted ESLint, and whitespace checks pass.
+
+- `2026-12-01` - `Canceled Add list reconciliation`: Track dashboard mount state separately from submission ownership so a stale committed Add refreshes the mounted list after cancellation. Preserve replacement drafts and suppress reads after unmount. The regression reproduces before correction; all 82 page/job-hook tests, targeted ESLint, and whitespace checks pass.
+
+- `2026-12-01` - `Retained Add submission recovery`: Keep one pending Add promise with its account-owned draft across auth pauses, block repeat submission, and reconcile the committed row only from the live form owner after recovery. Release failed submissions for retry and detach completed callbacks from canceled/replaced drafts or changed accounts. All 117 tests across five focused suites, targeted ESLint, and whitespace checks pass.
+
+- `2026-12-01` - `Homepage rendering and workspace recovery`: Render public homepage content, sign-in links, and metadata in the initial server/client response; verified visitors then enter the dashboard. Retain Add/Edit drafts and filters in an account-owned memory store while unavailable auth unmounts private work, and erase the store on sign-out/account changes. Keep role details visible at every width. All 176 focused tests, repository lint, production build, protected-page artifact checks, HTTP smoke checks, and six responsive widths pass. Local validation reused Next.js 16.2.12 rather than the pinned 16.3.3; four full-suite dependency-loading failures also reproduce on the unchanged baseline.
+
 - `2026-11-30` - `Billing auth recovery cooldown`: Preserve the existing Retry-After deadline when authentication recovers. Keep the refresh countdown aligned with that deadline and defer the guarded polling restart until expiry. Cover repeated auth outages, recovery after expiry, duplicate refresh prevention, unmount cleanup, and unchanged manual retry behavior; all 53 focused tests, targeted ESLint, and whitespace checks pass.
 
 - `2026-11-30` - `Billing success session authority`: Gate checkout polling and rendered results on auth status and private-work eligibility. Show session recovery during outages, cancel scheduled retries, ignore stale completions, and resume after authentication succeeds. Add regression coverage for retained identities, recovery, late requests, hidden results, and confirmed signed-out redirects.

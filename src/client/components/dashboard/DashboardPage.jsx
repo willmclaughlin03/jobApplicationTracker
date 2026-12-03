@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import { useAuth } from '../../contexts/AuthContext';
+import { useDashboardJobsRefresh, useDashboardState } from '../../contexts/DashboardStateContext';
 import { useJobs } from '../../hooks/useJobs';
 import { useJobFormModal } from '../../hooks/useJobFormModal';
 import JobTable from '../JobTable';
@@ -79,13 +80,14 @@ export default function DashboardPage() {
   const isAddFormActiveRef = useRef(false);
   const shouldRestoreAddFocusRef = useRef(false);
   const deleteInFlightRef = useRef(false);
-  const [statusFilter, setStatusFilter] = useState(null);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchResetKey, setSearchResetKey] = useState(0);
-  const [salaryFilterMin, setSalaryFilterMin] = useState(null);
-  const [salaryFilterMax, setSalaryFilterMax] = useState(null);
-  const [selectedDates, setSelectedDates] = useState(new Set());
-  const [filtersExpanded, setFiltersExpanded] = useState(true);
+
+  const [statusFilter, setStatusFilter] = useDashboardState('statusFilter', null);
+  const [searchQuery, setSearchQuery] = useDashboardState('searchQuery', '');
+  const [searchResetKey, setSearchResetKey] = useDashboardState('searchResetKey', 0);
+  const [salaryFilterMin, setSalaryFilterMin] = useDashboardState('salaryFilterMin', null);
+  const [salaryFilterMax, setSalaryFilterMax] = useDashboardState('salaryFilterMax', null);
+  const [selectedDates, setSelectedDates] = useDashboardState('selectedDates', () => new Set());
+  const [filtersExpanded, setFiltersExpanded] = useDashboardState('filtersExpanded', true);
 
   const handleDateToggle = (dateStr) => {
     setSelectedDates(prev => {
@@ -106,7 +108,7 @@ export default function DashboardPage() {
     allJobs,
     storageSummary,
     loading,
-    saving,
+    saving: mutationSaving,
     deleting,
     error,
     clearError,
@@ -114,6 +116,7 @@ export default function DashboardPage() {
     updateJob,
     deleteJob,
     refreshStorageSummary,
+    refetch,
     currentPage,
     totalCount,
     totalJobs,
@@ -121,6 +124,7 @@ export default function DashboardPage() {
     pageSize,
     goToPage,
   } = useJobs(user?.id, statusFilter, searchQuery, salaryFilterMin, salaryFilterMax, selectedDates);
+  const refreshJobsForSubmission = useDashboardJobsRefresh(refetch);
 
   const archivedCount = getStorageCount(storageSummary?.lockedCount);
   const dashboardBillingEntryLoading = loading && !storageSummary;
@@ -144,7 +148,30 @@ export default function DashboardPage() {
     closeAddForm,
     openEditForm,
     closeEditForm,
+    addSubmission,
+    submitAddJob,
+    clearAddSubmission,
   } = useJobFormModal();
+  const saving = mutationSaving || Boolean(addSubmission);
+
+  // A detached form must not hide a committed row from this account's active list.
+  // Only the active submission owner may close or clear the current form.
+  useEffect(() => {
+    if (!addSubmission) return undefined;
+    let active = true;
+    addSubmission.promise.then(result => {
+      if (result.stale && result.data) refreshJobsForSubmission(addSubmission);
+      if (!active) return;
+      if (result.success || (result.stale && result.data)) {
+        shouldRestoreAddFocusRef.current = isAddFormActiveRef.current;
+        closeAddForm();
+      } else {
+        clearAddSubmission();
+      }
+    });
+    return () => { active = false; };
+  }, [addSubmission, clearAddSubmission, closeAddForm, refreshJobsForSubmission]);
+
   const hasCompetingFocusOwner = Boolean(
     editingJob
     || jobToDelete
@@ -253,12 +280,9 @@ export default function DashboardPage() {
    * Submit one application through the existing guarded mutation workflow.
    *
    * @param {object} jobData - Existing validated application payload.
-   * @returns {Promise<void>} Resolves after the mutation result is handled.
+   * @returns {Promise<object>} Shared result, reconciled by the live form owner.
    */
-  const handleAddJob = async (jobData) => {
-    const result = await addJob(jobData);
-    if (result.success) handleAddFormClose();
-  };
+  const handleAddJob = (jobData) => submitAddJob(addJob, jobData);
 
   const handleUpdateJob = async (id, updates) => {
     const result = await updateJob(id, updates);
