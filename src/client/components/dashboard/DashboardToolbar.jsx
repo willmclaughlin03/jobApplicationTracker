@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
+import { useDashboardState } from '../../contexts/DashboardStateContext';
 import DOMPurify from 'isomorphic-dompurify';
 import { Plus, Search, X } from 'lucide-react';
 import InfoTooltip from '../InfoTooltip';
@@ -31,8 +32,9 @@ export default function DashboardToolbar({
   addTriggerRef,
   onAddToggle,
 }) {
-  const [localSearch, setLocalSearch] = useState(searchQuery || '');
+  const [localSearch, setLocalSearch] = useDashboardState('searchDraft', searchQuery || '');
   const searchTimerRef = useRef(null);
+  const lastResetKeyRef = useRef(searchResetKey);
 
   /**
    * Clear draft search work only for an explicit page-owned reset.
@@ -43,14 +45,19 @@ export default function DashboardToolbar({
    * @returns {void}
    */
   useEffect(() => {
+    if (lastResetKeyRef.current === searchResetKey) return;
+    lastResetKeyRef.current = searchResetKey;
     clearTimeout(searchTimerRef.current);
     setLocalSearch('');
-  }, [searchResetKey]);
+  }, [searchResetKey, setLocalSearch]);
 
-  /** Cancel pending company-search work when the toolbar unmounts. */
-  useEffect(() => () => {
-    clearTimeout(searchTimerRef.current);
-  }, []);
+  /** Apply a sanitized draft after typing or same-account recovery; cancel on pause. */
+  useEffect(() => {
+    const sanitized = DOMPurify.sanitize(localSearch, { ALLOWED_TAGS: [] });
+    if (sanitized === searchQuery) return undefined;
+    searchTimerRef.current = setTimeout(() => onSearchChange(sanitized), 300);
+    return () => clearTimeout(searchTimerRef.current);
+  }, [localSearch, searchQuery, onSearchChange]);
 
   /**
    * Debounce and sanitize one company-search edit before applying it.
@@ -61,10 +68,6 @@ export default function DashboardToolbar({
   const handleSearchChange = (event) => {
     const value = event.target.value;
     setLocalSearch(value);
-    clearTimeout(searchTimerRef.current);
-    searchTimerRef.current = setTimeout(() => {
-      onSearchChange(DOMPurify.sanitize(value, { ALLOWED_TAGS: [] }));
-    }, 300);
   };
 
   /**

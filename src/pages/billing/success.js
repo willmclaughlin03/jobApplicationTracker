@@ -13,7 +13,7 @@ export async function getServerSideProps({ res }) {
 }
 
 import Link from 'next/link';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/router';
 import { ArrowRight, CheckCircle2, CircleAlert, Clock3, RefreshCw } from 'lucide-react';
 import PublicPageShell, {
@@ -155,12 +155,20 @@ function getOutcomeCopy(outcome, checkoutState) {
  */
 export default function BillingSuccessPage() {
   const router = useRouter();
-  const { user, loading: authLoading } = useAuth();
+  const { user, loading: authLoading, authStatus, canPerformUserWork } = useAuth();
+  const isAuthLoading = authLoading || authStatus === 'loading';
+  // Honor explicit session authority while supporting legacy user/loading callers.
+  const canPollBilling = Boolean(user)
+    && (authStatus == null || authStatus === 'authenticated')
+    && canPerformUserWork !== false;
+  const isSignedOut = !user
+    && (authStatus == null || authStatus === 'anonymous' || authStatus === 'signed_out_local');
   const [outcome, setOutcome] = useState(BILLING_SUCCESS_OUTCOMES.CONTINUE);
   const [checkoutState, setCheckoutState] = useState('pending');
   const [refreshPending, setRefreshPending] = useState(false);
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [rateLimitCooldownSeconds, setRateLimitCooldownSeconds] = useState(null);
+  const rateLimitCooldownUntilRef = useRef(0);
 
   const sessionId = useMemo(
     () => getSessionId(router.query.session_id),
@@ -168,10 +176,10 @@ export default function BillingSuccessPage() {
   );
 
   useEffect(() => {
-    if (!authLoading && !user) {
+    if (!isAuthLoading && isSignedOut) {
       router.push('/login');
     }
-  }, [authLoading, router, user]);
+  }, [isAuthLoading, isSignedOut, router]);
 
   /**
    * Poll the canonical checkout-status route after the Stripe redirect lands.
@@ -180,10 +188,12 @@ export default function BillingSuccessPage() {
    * instead of trusting the redirect alone.
    *
    * Dependency contract:
-   * - starts only when authLoading is false, user exists, router.isReady is true,
-   *   and the sessionId query param has been derived
-   * - restarts when refreshVersion increments via manual refresh after the
-   *   click handler latches refreshPending to block duplicate refreshes
+   * - starts only when auth is ready and permits user work, router.isReady is
+   *   true, and the sessionId query param has been derived
+   * - preserves the Retry-After deadline across auth recovery and defers the
+   *   next run until the remaining cooldown expires
+   * - restarts when manual refresh or deferred auth recovery increments
+   *   refreshVersion and latches refreshPending to block duplicate refreshes
    * - stops when auth/user/router/session prerequisites disappear or the effect
    *   is replaced/unmounted
    *
@@ -206,7 +216,7 @@ export default function BillingSuccessPage() {
   useEffect(() => {
     const shouldResetRefreshPending = refreshVersion > 0;
 
-    if (!router.isReady || authLoading || !user) {
+    if (!router.isReady || isAuthLoading || !canPollBilling) {
       if (shouldResetRefreshPending) {
         setRefreshPending(false);
       }
@@ -226,7 +236,6 @@ export default function BillingSuccessPage() {
 
     let isCancelled = false;
     const timers = [];
-    setRateLimitCooldownSeconds(null);
 
     /**
      * Execute one checkout-status poll tick and either settle the rendered
@@ -274,6 +283,7 @@ export default function BillingSuccessPage() {
 
         timers.forEach((timer) => window.clearTimeout(timer));
         timers.length = 0;
+        rateLimitCooldownUntilRef.current = 0;
         setRateLimitCooldownSeconds(null);
         setOutcome(BILLING_SUCCESS_OUTCOMES.TERMINAL_ERROR);
         setCheckoutState('error');
@@ -288,11 +298,11 @@ export default function BillingSuccessPage() {
         return;
       }
 
-      setRateLimitCooldownSeconds(
-        interpreted.outcome === BILLING_SUCCESS_OUTCOMES.RATE_LIMITED
-          ? interpreted.retryAfterSeconds ?? null
-          : null
-      );
+      const cooldownSeconds = interpreted.outcome === BILLING_SUCCESS_OUTCOMES.RATE_LIMITED
+        ? interpreted.retryAfterSeconds ?? null
+        : null;
+      rateLimitCooldownUntilRef.current = cooldownSeconds ? Date.now() + cooldownSeconds * 1000 : 0;
+      setRateLimitCooldownSeconds(cooldownSeconds);
 
       if (interpreted.outcome === BILLING_SUCCESS_OUTCOMES.CONTINUE) {
         setOutcome(BILLING_SUCCESS_OUTCOMES.CONTINUE);
@@ -326,13 +336,24 @@ export default function BillingSuccessPage() {
       }
     }
 
-    runPoll(0);
+    const cooldownDelayMs = Math.max(0, rateLimitCooldownUntilRef.current - Date.now());
+    if (cooldownDelayMs > 0) {
+      // Reuse the guarded refresh run so recovery cannot race a manual refresh.
+      const timer = window.setTimeout(() => {
+        setRefreshPending(true);
+        setRefreshVersion((value) => value + 1);
+      }, cooldownDelayMs);
+      timers.push(timer);
+    } else {
+      setRateLimitCooldownSeconds(null);
+      runPoll(0);
+    }
 
     return () => {
       isCancelled = true;
       timers.forEach((timer) => window.clearTimeout(timer));
     };
-  }, [authLoading, refreshVersion, router.isReady, sessionId, user]);
+  }, [canPollBilling, isAuthLoading, refreshVersion, router.isReady, sessionId, user]);
 
   useEffect(() => {
     if (!Number.isFinite(rateLimitCooldownSeconds) || rateLimitCooldownSeconds <= 0) {
@@ -340,13 +361,9 @@ export default function BillingSuccessPage() {
     }
 
     const timer = window.setTimeout(() => {
-      setRateLimitCooldownSeconds((currentValue) => {
-        if (!Number.isFinite(currentValue) || currentValue <= 1) {
-          return null;
-        }
-
-        return currentValue - 1;
-      });
+      // Match the polling deadline even if background-tab timers run late.
+      const remainingSeconds = Math.ceil((rateLimitCooldownUntilRef.current - Date.now()) / 1000);
+      setRateLimitCooldownSeconds(remainingSeconds > 0 ? remainingSeconds : null);
     }, 1000);
 
     return () => {
@@ -354,7 +371,7 @@ export default function BillingSuccessPage() {
     };
   }, [rateLimitCooldownSeconds]);
 
-  if (authLoading) {
+  if (isAuthLoading) {
     return (
       <PublicPageShell>
         <div role="status" aria-live="polite" className="flex items-center gap-3 text-dashboard-body text-dashboard-muted">
@@ -365,8 +382,21 @@ export default function BillingSuccessPage() {
     );
   }
 
-  if (!user) {
+  if (isSignedOut) {
     return null;
+  }
+
+  if (!canPollBilling) {
+    return (
+      <PublicPageShell>
+        <div role="alert">
+          <h1 className="text-2xl font-semibold text-dashboard-text">Session temporarily unavailable</h1>
+          <p className="mt-3 text-dashboard-body leading-6 text-dashboard-muted">
+            We couldn’t confirm your session. Refresh this page to check again.
+          </p>
+        </div>
+      </PublicPageShell>
+    );
   }
 
   const copy = getOutcomeCopy(outcome, checkoutState);

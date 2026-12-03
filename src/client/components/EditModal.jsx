@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { useDashboardState } from '../contexts/DashboardStateContext';
 import { X } from 'lucide-react';
 import { JobFormFields, INITIAL_FORM_DATA } from './forms/index.js';
 import Spinner from './Spinner.jsx';
@@ -8,7 +9,8 @@ import { COMPANY_MAX_LENGTH, POSITION_MAX_LENGTH, NOTES_MAX_LENGTH, SALARY_MAX_V
 const EDIT_DIALOG_TITLE_ID = 'edit-application-dialog-title';
 
 export default function EditModal({ job, onSave, onClose, saving }) {
-  const [formData, setFormData] = useState(INITIAL_FORM_DATA);
+  const [draft, setDraft] = useDashboardState('editDraft', { jobId: null, data: INITIAL_FORM_DATA });
+  const formData = draft.data;
   const [fieldErrors, setFieldErrors] = useState({});
 
   /**
@@ -25,22 +27,22 @@ export default function EditModal({ job, onSave, onClose, saving }) {
   const { containerRef } = useOverlayAccessibility(Boolean(job), requestClose);
 
   useEffect(() => {
-    if (job) {
-      setFormData({
+    if (job && draft.jobId !== job.id) {
+      setDraft({ jobId: job.id, data: {
         company: job.company || '',
         position: job.position || '',
         status: job.status || 'applied',
         notes: job.notes || '',
         salary_min: job.salary_min ?? '',
         salary_max: job.salary_max ?? '',
-      });
+      } });
       setFieldErrors({});
     }
-  }, [job]);
+  }, [job, draft.jobId, setDraft]);
 
   const handleChange = (e) => {
     const { name, value } = e.target;
-    setFormData(prev => ({ ...prev, [name]: value }));
+    setDraft(prev => ({ ...prev, data: { ...prev.data, [name]: value } }));
     if (fieldErrors[name]) {
       setFieldErrors(prev => ({ ...prev, [name]: null }));
     }
