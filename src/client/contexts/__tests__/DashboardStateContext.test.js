@@ -148,7 +148,8 @@ it('retries pending submissions when a concurrent Add supersedes the mount read'
   expect(mockApiGet).toHaveBeenCalledTimes(3);
 });
 
-it('leaves reconciliation to the replacement mount when recovery pauses during a read', async () => {
+/** Both settlement orders must stop automatic recovery while allowing an explicit retry. */
+it.each(['before', 'after'])('stops recovery when the replacement mount fails %s the old read settles', async (failureTiming) => {
   await renderWorkspace();
   await renderWorkspace(false);
   const submission = {};
@@ -161,10 +162,17 @@ it('leaves reconciliation to the replacement mount when recovery pauses during a
   await renderWorkspace();
   expect(mockApiGet).toHaveBeenCalledTimes(3);
 
+  if (failureTiming === 'before') {
+    await act(async () => { replacementRead.resolve({ error: { code: 'FETCH_FAILED' } }); });
+    expect(mockApiGet).toHaveBeenCalledTimes(3);
+  }
   await act(async () => { oldRead.resolve(jobsResponse([savedJob])); });
   expect(jobs.allJobs).toEqual([]);
-  await act(async () => { replacementRead.resolve({ error: { code: 'FETCH_FAILED' } }); });
+  if (failureTiming === 'after') {
+    await act(async () => { replacementRead.resolve({ error: { code: 'FETCH_FAILED' } }); });
+  }
   expect(mockApiGet).toHaveBeenCalledTimes(3);
+  expect(jobs.error).toBeTruthy();
 
   mockApiGet.mockResolvedValueOnce(jobsResponse([savedJob]));
   await act(async () => { queueSubmission(submission); });

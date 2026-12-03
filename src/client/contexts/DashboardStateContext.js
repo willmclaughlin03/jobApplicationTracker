@@ -13,6 +13,10 @@ function readDashboardJobs(jobsRefresh, callback) {
   const read = { callback, promise: null };
   jobsRefresh.read = read;
   read.promise = Promise.resolve(callback()).then(result => {
+    if (callback === jobsRefresh.callback && !result?.stale && !result?.success) {
+      // Stop older recovery runners even after this failed replacement read clears.
+      jobsRefresh.failureVersion += 1;
+    }
     if (callback === jobsRefresh.callback && result?.success && !result.stale) {
       for (const submission of submissions) {
         jobsRefresh.reconciled.add(submission);
@@ -34,9 +38,11 @@ function readDashboardJobs(jobsRefresh, callback) {
  */
 async function refreshPendingAdds(jobsRefresh) {
   if (jobsRefresh.running) return;
+  const failureVersion = jobsRefresh.failureVersion;
   jobsRefresh.running = true;
   try {
-    while (jobsRefresh.callback && jobsRefresh.pending.size > 0) {
+    while (jobsRefresh.callback && jobsRefresh.pending.size > 0
+      && jobsRefresh.failureVersion === failureVersion) {
       const callback = jobsRefresh.callback;
       const result = await (jobsRefresh.read?.callback === callback
         ? jobsRefresh.read.promise
@@ -57,7 +63,7 @@ async function refreshPendingAdds(jobsRefresh) {
 export function DashboardStateProvider({ children }) {
   const owner = useRef({
     values: new Map(),
-    jobsRefresh: { callback: null, read: null, reconciled: new WeakSet(), pending: new Set(), running: false },
+    jobsRefresh: { callback: null, read: null, reconciled: new WeakSet(), pending: new Set(), running: false, failureVersion: 0 },
   });
   // A pause keeps this owner mounted; leaving the account erases its saved values.
   useEffect(() => {
@@ -90,7 +96,7 @@ export function useDashboardJobsMountRead(refetch) {
  */
 export function useDashboardJobsRefresh(refetch) {
   const owner = useContext(DashboardStateContext);
-  const localRefresh = useRef({ callback: null, read: null, reconciled: new WeakSet(), pending: new Set(), running: false });
+  const localRefresh = useRef({ callback: null, read: null, reconciled: new WeakSet(), pending: new Set(), running: false, failureVersion: 0 });
   const jobsRefresh = owner?.jobsRefresh ?? localRefresh.current;
 
   useEffect(() => {
