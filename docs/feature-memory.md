@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-05` - `Persistent recovery controls`: Keep committed-Add reconciliation retry visible after dismissing its error, and keep billing cooldown ticks running when a late same-owner 429 extends the deadline without changing the displayed second. All 119 tests across four focused suites, repository-wide ESLint, and whitespace checks pass.
+
 - `2026-12-05` - `Session and billing recovery review follow-ups`: Add an in-place session retry that preserves same-account drafts while private hooks remain paused, plus a shared GET-only retry for failed committed-Add reconciliation. Retain late billing cooldowns only for their account and checkout owner, discard stale outcomes, and clarify both Add reconciliation paths. Strengthen retry, ownership, and post-unmount read coverage; all 195 tests across ten focused suites pass.
 
 - `2026-12-02` - `Resume Add recovery for post-failure submissions`: Remember the failure version of each recovery request so submissions queued after a replacement read fails start a fresh runner when the superseded runner exits. Preserve the failure guard and coalesce duplicate callbacks. Both new regression cases fail before the fix; all 101 tests across three focused suites, targeted ESLint, and whitespace checks pass.

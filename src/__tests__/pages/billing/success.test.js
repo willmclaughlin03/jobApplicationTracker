@@ -441,6 +441,48 @@ describe('BillingSuccessPage', () => {
     expect(mockApiPost).toHaveBeenCalledTimes(3);
   });
 
+  /** A late same-owner 429 can extend the deadline without changing the next displayed second. */
+  it('continues an active countdown after a canceled poll extends its deadline', async () => {
+    const authenticated = { user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    let resolvePoll;
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }))
+      .mockResolvedValueOnce({ data: { error: 'RATE_LIMIT_EXCEEDED' }, meta: { status: 429, retryAfterSeconds: 5 } })
+      .mockResolvedValueOnce({ data: { data: { state: 'active' } } });
+    const el = await renderBillingSuccessPage();
+    mockUseAuth.mockReturnValue({ ...authenticated, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 5s');
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 4s');
+
+    await act(async () => resolvePoll({
+      data: { error: 'RATE_LIMIT_EXCEEDED' }, meta: { status: 429, retryAfterSeconds: 5 },
+    }));
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 4s');
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 3s');
+    await advanceTimersAndFlush(1000);
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 1s');
+    await advanceTimersAndFlush(999);
+    expect(el.querySelector('button').disabled).toBe(true);
+    await act(async () => el.querySelector('button').click());
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    await advanceTimersAndFlush(1);
+    expect(el.querySelector('button').textContent).toBe('Refresh status');
+    expect(el.querySelector('button').disabled).toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    await act(async () => el.querySelector('button').click());
+    expect(mockApiPost).toHaveBeenCalledTimes(3);
+    expect(el.textContent).toContain('Premium access is active');
+  });
+
   /** Expiry while auth is unavailable permits one request only after successful recovery. */
   it('resumes immediately when auth recovers after the cooldown expires', async () => {
     const user = { id: 'user-123' };
@@ -479,6 +521,7 @@ describe('BillingSuccessPage', () => {
     mockUseAuth.mockReturnValue(authenticated);
     await act(async () => root.render(React.createElement(BillingSuccessPage)));
     cleanup();
+    expect(jest.getTimerCount()).toBe(0);
     await advanceTimersAndFlush(6000);
 
     expect(mockApiPost).toHaveBeenCalledTimes(1);

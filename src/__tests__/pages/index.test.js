@@ -1185,7 +1185,7 @@ describe('Dashboard billing entry integration', () => {
   });
 
   it.each(['before recovery', 'after recovery'])(
-    'retries only the list GET when a stale Add committed %s cannot be reconciled', async (timing) => {
+    'keeps GET-only reconciliation available after dismissing an error for an Add committed %s', async (timing) => {
       mockRenderRealForms = true;
       mockUseJobFormModal.mockImplementation(useControlledJobFormState);
       mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
@@ -1218,7 +1218,11 @@ describe('Dashboard billing entry integration', () => {
         });
       }
       expect(element.querySelector('#company')).toBeNull();
+      expect(element.querySelector('[role=alert]').textContent).toContain('Failed to load jobs.');
+      click(findButtonByText(element, 'Dismiss'));
+      expect(element.querySelector('[role=alert]')).toBeNull();
       const retryButton = findButtonByText(element, 'Retry loading applications');
+      expect(retryButton).toBeTruthy();
       expect(retryButton.type).toBe('button');
       const readsBeforeRetry = mockApiGet.mock.calls.length;
       let finishRetry;
@@ -1229,6 +1233,7 @@ describe('Dashboard billing entry integration', () => {
       });
       expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRetry + 1);
       expect(mockApiGet).toHaveBeenLastCalledWith('/api');
+      expect(findButtonByText(element, 'Retry loading applications').disabled).toBe(true);
       expect(mockApiPost).toHaveBeenCalledTimes(1);
       expect(element.querySelector('#company')).toBeNull();
       await act(async () => finishRetry({ data: null, error: 'Still unavailable' }));
@@ -1237,6 +1242,7 @@ describe('Dashboard billing entry integration', () => {
       expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRetry + 2);
       expect(mockLatestJobTableProps.jobs).toEqual([committedJob]);
       expect(element.querySelector('[role=alert]')).toBeNull();
+      expect(findButtonByText(element, 'Retry loading applications')).toBeUndefined();
       expect(element.querySelector('#company')).toBeNull();
       mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
       act(() => root.render(React.createElement(Dashboard)));

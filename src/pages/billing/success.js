@@ -382,14 +382,14 @@ export default function BillingSuccessPage() {
       return undefined;
     }
 
-    const timer = window.setTimeout(() => {
-      // Match the polling deadline even if background-tab timers run late.
+    const timer = window.setInterval(() => {
+      // Keep ticking when a late 429 extends the deadline but leaves this second unchanged.
       const remainingSeconds = Math.ceil((rateLimitCooldownUntilRef.current - Date.now()) / 1000);
       setRateLimitCooldownSeconds(remainingSeconds > 0 ? remainingSeconds : null);
     }, 1000);
 
     return () => {
-      window.clearTimeout(timer);
+      window.clearInterval(timer);
     };
   }, [rateLimitCooldownSeconds]);
 
