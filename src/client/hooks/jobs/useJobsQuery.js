@@ -1,4 +1,4 @@
-import { useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback } from 'react';
 import { api } from '../../lib/api.js';
 import { normalizeError, ERROR_MESSAGES } from '../../../shared/errors.js';
 
@@ -10,9 +10,26 @@ export function useJobsQuery() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const jobsRequestRef = useRef(0);
+  const pendingJobsRequestRef = useRef(null);
   const storageSummaryRequestRef = useRef(0);
+  const activeRef = useRef(true);
+
+  // Home unmounts this query owner during auth outages; block retained callbacks
+  // and invalidate pending responses before the same account mounts a new owner.
+  useEffect(() => {
+    activeRef.current = true;
+    return () => {
+      activeRef.current = false;
+      jobsRequestRef.current += 1;
+      storageSummaryRequestRef.current += 1;
+    };
+  }, []);
 
   const clearError = useCallback(() => setError(null), []);
+
+  /** Report a live list read synchronously so retries can replace invalidated requests and coalesce clicks. */
+  const isJobsFetchPending = useCallback(() => activeRef.current
+    && pendingJobsRequestRef.current === jobsRequestRef.current, []);
 
   /**
    * Fetches all jobs for the authenticated user in a single request.
@@ -28,11 +45,13 @@ export function useJobsQuery() {
    * @returns {Promise<{ success: boolean, data: Job[]|null, count: number, storageSummary: object|null, error: string|null, stale?: boolean }>}
    */
   const fetchJobs = useCallback(async () => {
+    if (!activeRef.current) return { success: false, stale: true };
     setLoading(true);
     setError(null);
 
     const requestId = jobsRequestRef.current + 1;
     jobsRequestRef.current = requestId;
+    pendingJobsRequestRef.current = requestId;
     let response = null;
     let apiError = null;
 
@@ -45,6 +64,7 @@ export function useJobsQuery() {
     if (requestId !== jobsRequestRef.current) {
       return { success: false, data: null, count: 0, storageSummary: null, error: null, stale: true };
     }
+    pendingJobsRequestRef.current = null;
 
     if (apiError || response?.error) {
       const normalizedError = normalizeError(apiError || response?.error, ERROR_MESSAGES.FETCH_FAILED);
@@ -78,6 +98,7 @@ export function useJobsQuery() {
    * @returns {Promise<{ success: boolean, storageSummary: object|null, error: object|null, stale?: boolean }>}
    */
   const refreshStorageSummary = useCallback(async () => {
+    if (!activeRef.current) return { success: false, stale: true };
     const requestId = storageSummaryRequestRef.current + 1;
     storageSummaryRequestRef.current = requestId;
     let response = null;
@@ -144,8 +165,12 @@ export function useJobsQuery() {
     return true;
   }, []);
 
+  /**
+   * Insert the created job only if no completed list read already contains its ID.
+   * Preserve the existing rows and their order when a delayed POST arrives.
+   */
   const prependJob = useCallback((job) => {
-    setJobs(prev => [job, ...prev]);
+    setJobs(prev => prev.some(existingJob => existingJob.id === job.id) ? prev : [job, ...prev]);
   }, []);
 
   const updateJobInList = useCallback((id, updates) => {
@@ -167,6 +192,7 @@ export function useJobsQuery() {
     error,
     clearError,
     fetchJobs,
+    isJobsFetchPending,
     refreshStorageSummary,
     invalidateJobsFetches,
     applyStorageSummary,

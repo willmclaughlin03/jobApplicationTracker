@@ -22,12 +22,25 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const mockRouter = {
   push: jest.fn(),
   replace: jest.fn(),
+  reload: jest.fn(),
 };
 const mockUseAuth = jest.fn();
 const mockUseJobs = jest.fn();
 const mockUseJobFormModal = jest.fn();
 const mockSignOut = jest.fn();
+const mockRetrySession = jest.fn();
 const mockToggleAddForm = jest.fn();
+const mockApiGet = jest.fn();
+const mockApiPost = jest.fn();
+const originalFetch = global.fetch;
+
+jest.mock('../../client/lib/api.js', () => ({
+  api: { get: (...args) => mockApiGet(...args), post: (...args) => mockApiPost(...args) },
+}));
+
+jest.mock('../../client/lib/supabaseBrowser.js', () => ({
+  supabaseBrowser: { auth: { signInWithOAuth: jest.fn() } },
+}));
 
 let mockLatestUpgradeModalProps = null;
 let mockLatestSidebarProps = null;
@@ -37,6 +50,7 @@ let mockLatestJobTableProps = null;
 let mockLatestEditModalProps = null;
 let mockLatestDeleteModalProps = null;
 let mockLatestJobFormProps = null;
+let mockRenderRealForms = false;
 const mockWideMediaQuery = {
   matches: false,
   addEventListener: jest.fn(),
@@ -194,6 +208,9 @@ jest.mock('../../client/components/JobForm', () => {
   /** Expose page-owned Add callbacks without duplicating component validation. */
   return function MockJobForm(props) {
     mockLatestJobFormProps = props;
+    if (mockRenderRealForms) {
+      return React.createElement(jest.requireActual('../../client/components/JobForm').default, props);
+    }
     return React.createElement('div', { 'data-testid': 'job-form' }, [
       React.createElement('button', {
         key: 'cancel',
@@ -215,6 +232,9 @@ jest.mock('../../client/components/EditModal', () => {
   /** Capture edit-modal callbacks and expose one dialog-owned focus target. */
   return function MockEditModal(props) {
     mockLatestEditModalProps = props;
+    if (mockRenderRealForms) {
+      return React.createElement(jest.requireActual('../../client/components/EditModal').default, props);
+    }
     return React.createElement('div', { role: 'dialog' }, React.createElement('input', {
       'aria-label': 'Edit company',
       defaultValue: props.job.company,
@@ -295,6 +315,7 @@ function buildJobsState(storageSummary) {
     updateJob: jest.fn().mockResolvedValue({ success: true }),
     deleteJob: jest.fn().mockResolvedValue({ success: true }),
     refreshStorageSummary: jest.fn(),
+    refetch: jest.fn(),
     currentPage: 1,
     totalCount: 0,
     totalJobs: 0,
@@ -329,20 +350,7 @@ function buildJobFormState() {
  * @returns {object} Stateful useJobFormModal-compatible contract.
  */
 function useControlledJobFormState() {
-  const [showForm, setShowForm] = React.useState(false);
-  const [editingJob, setEditingJob] = React.useState(null);
-
-  return {
-    showForm,
-    editingJob,
-    toggleAddForm: () => setShowForm((current) => !current),
-    closeAddForm: () => setShowForm(false),
-    openEditForm: (job) => {
-      setEditingJob(job);
-      setShowForm(false);
-    },
-    closeEditForm: () => setEditingJob(null),
-  };
+  return jest.requireActual('../../client/hooks/useJobFormModal').useJobFormModal();
 }
 
 /**
@@ -361,17 +369,18 @@ function setWideLayout(isWide) {
 }
 
 /**
- * Render the authenticated Dashboard with the current hook fixtures.
+ * Render Home with hook fixtures or an optional real AuthProvider wrapper.
  *
+ * @param {React.ReactElement} [page] - Optional provider-wrapped Home element.
  * @returns {HTMLElement} Rendered Dashboard container.
  */
-function renderDashboard() {
+function renderDashboard(page = React.createElement(Dashboard)) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
 
   act(() => {
-    root.render(React.createElement(Dashboard));
+    root.render(page);
   });
 
   return container;
@@ -477,6 +486,7 @@ describe('Dashboard billing entry integration', () => {
     mockLatestEditModalProps = null;
     mockLatestDeleteModalProps = null;
     mockLatestJobFormProps = null;
+    mockRenderRealForms = false;
     mockSignOut.mockResolvedValue({ error: null });
     mockUseAuth.mockReturnValue({
       user: { id: 'user-123', email: 'member@example.com' },
@@ -493,9 +503,21 @@ describe('Dashboard billing entry integration', () => {
   afterEach(() => {
     cleanup();
     jest.useRealTimers();
+    jest.restoreAllMocks();
+    global.fetch = originalFetch;
   });
 
-  it('keeps the dashboard shell and font variable while authentication loads', () => {
+  it('keeps the session-dependent entry response private without serializing user data', async () => {
+    const res = { setHeader: jest.fn() };
+    const result = await require('../../pages/index.js').getServerSideProps({ res });
+    expect(result).toEqual({ props: {} });
+    expect(res.setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
+    expect(res.setHeader).toHaveBeenCalledWith('CDN-Cache-Control', 'no-store');
+    expect(res.setHeader).toHaveBeenCalledWith('Vercel-CDN-Cache-Control', 'no-store');
+    expect(mockUseJobs).not.toHaveBeenCalled();
+  });
+
+  it('shows the public homepage without private work until the first session resolves', () => {
     mockUseAuth.mockReturnValue({
       user: null,
       loading: true,
@@ -504,12 +526,758 @@ describe('Dashboard billing entry integration', () => {
 
     const element = renderDashboard();
 
-    expectDashboardShell(element);
-    expect(
-      element.querySelector('.dashboard-root [data-testid=dashboard-skeleton-marker]')
-    ).toBeTruthy();
-    expect(element.querySelectorAll('.dashboard-root')).toHaveLength(1);
+    expect(element.querySelector('.public-page-root')).toBeTruthy();
+    expect(element.querySelector('#home-heading')).toBeTruthy();
+    expect(element.querySelector('a[href="/login"]').textContent).toBe('Sign in');
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
+
+    mockUseAuth.mockReturnValue({
+      user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true,
+    });
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(element.querySelector('#applications-heading')).toBeTruthy();
   });
+
+  it('shows the homepage to anonymous visitors without redirecting or mounting private hooks', () => {
+    mockUseAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      authStatus: 'anonymous',
+      canPerformUserWork: false,
+      signOut: mockSignOut,
+    });
+
+    const element = renderDashboard();
+    act(() => root.render(React.createElement(Dashboard)));
+
+    expect(mockRouter.push).not.toHaveBeenCalled();
+    expect(mockRouter.replace).not.toHaveBeenCalled();
+    expect(element.querySelector('#home-heading').textContent).toBe('Your job search,organized.');
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
+  });
+
+  it('supports the current provider user/loading contract for signed-out visitors', () => {
+    mockUseAuth.mockReturnValue({ user: null, loading: false, signOut: mockSignOut });
+    const element = renderDashboard();
+    expect(element.querySelector('#home-heading')).toBeTruthy();
+    expect(mockUseJobs).not.toHaveBeenCalled();
+  });
+
+  it('opens the existing dashboard directly for an authenticated visitor', () => {
+    const element = renderDashboard();
+    expect(element.querySelector('#applications-heading')).toBeTruthy();
+    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(mockRouter.push).not.toHaveBeenCalled();
+    expect(mockUseJobs).toHaveBeenCalledWith('user-123', null, '', null, null, new Set());
+  });
+
+  it.each(['unavailable', 'logout_unconfirmed', 'terminal_unauthenticated', 'unknown'])(
+    'does not mount private work from a retained user in the %s state', (authStatus) => {
+      mockUseAuth.mockReturnValue({
+        user: { id: 'user-123' }, loading: false, authStatus, canPerformUserWork: false,
+      });
+      const element = renderDashboard();
+      expect(element.querySelector('[role=alert]')).toBeTruthy();
+      expect(element.querySelector('#home-heading')).toBeNull();
+      expect(mockUseJobs).not.toHaveBeenCalled();
+      expect(mockUseJobFormModal).not.toHaveBeenCalled();
+      expect(mockRouter.push).not.toHaveBeenCalled();
+    }
+  );
+
+  it('discards the old workspace when the current account changes', () => {
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    const element = renderDashboard();
+    click(findButtonByText(element, 'Add Application'));
+    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+
+    mockUseAuth.mockReturnValue({ user: { id: 'another-user' }, loading: false, signOut: mockSignOut });
+    act(() => root.render(React.createElement(Dashboard)));
+
+    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+    expect(mockUseJobs).toHaveBeenLastCalledWith('another-user', null, '', null, null, new Set());
+  });
+
+  it('unmounts the dashboard and its media listener when the session becomes anonymous', () => {
+    const element = renderDashboard();
+    expect(mockWideMediaListeners.size).toBe(1);
+    mockUseAuth.mockReturnValue({ user: null, loading: false, authStatus: 'anonymous' });
+    mockUseJobs.mockClear();
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('#home-heading')).toBeTruthy();
+    expect(element.querySelector('#applications-heading')).toBeNull();
+    expect(mockWideMediaListeners.size).toBe(0);
+    expect(mockUseJobs).not.toHaveBeenCalled();
+  });
+
+  it('locks unavailable auth without redirecting to login or exposing private jobs', () => {
+    mockUseAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      authStatus: 'unavailable',
+      canPerformUserWork: false,
+      signOut: mockSignOut,
+      retrySession: mockRetrySession,
+    });
+
+    const element = renderDashboard();
+
+    expect(mockRouter.replace).not.toHaveBeenCalledWith('/login');
+    expect(mockRouter.push).not.toHaveBeenCalledWith('/login');
+    expect(element.querySelector('#applications-heading')).toBeNull();
+    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
+    click(findButtonByText(element, 'Retry session'));
+    expect(mockRetrySession).toHaveBeenCalledTimes(1);
+    expect(mockRouter.reload).not.toHaveBeenCalled();
+  });
+
+  it('does not start private data hooks while session authority is unavailable', () => {
+    mockUseAuth.mockReturnValue({
+      user: null,
+      loading: false,
+      authStatus: 'unavailable',
+      canPerformUserWork: false,
+      signOut: mockSignOut,
+    });
+
+    renderDashboard();
+
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
+  });
+
+  it('restores the same account form and all filters after an unavailable check', () => {
+    jest.useFakeTimers();
+    let authState = {
+      user: { id: 'user-123', email: null },
+      loading: false,
+      authStatus: 'authenticated',
+      canPerformUserWork: true,
+      signOut: mockSignOut,
+    };
+    mockUseAuth.mockImplementation(() => authState);
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    const element = renderDashboard();
+
+    click(findButtonByText(element, 'Add Application'));
+    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+    act(() => {
+      mockLatestSidebarProps.onFilterChange('interviewing');
+      mockLatestSidebarProps.onSalaryFilterMinChange(60000);
+      mockLatestSidebarProps.onSalaryFilterMaxChange(120000);
+      mockLatestActivityProps.onDateToggle('2026-08-01');
+    });
+    changeInput(element.querySelector('#job-search'), 'Saved search');
+    act(() => jest.advanceTimersByTime(300));
+    changeInput(element.querySelector('#job-search'), 'Pending search');
+
+    authState = {
+      user: { id: 'user-123', email: null },
+      loading: false,
+      authStatus: 'unavailable',
+      canPerformUserWork: false,
+      signOut: mockSignOut,
+    };
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+    mockUseJobs.mockClear();
+    act(() => jest.advanceTimersByTime(1000));
+    expect(mockUseJobs).not.toHaveBeenCalled();
+
+    authState = {
+      user: { id: 'user-123', email: null },
+      loading: false,
+      authStatus: 'authenticated',
+      canPerformUserWork: true,
+      signOut: mockSignOut,
+    };
+    act(() => root.render(React.createElement(Dashboard)));
+
+    expect(element.querySelector('#applications-heading')).toBeTruthy();
+    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+    expect(mockUseJobs).toHaveBeenLastCalledWith(
+      'user-123', 'interviewing', 'Saved search', 60000, 120000, new Set(['2026-08-01'])
+    );
+    expect(element.querySelector('#job-search').value).toBe('Pending search');
+    act(() => jest.advanceTimersByTime(300));
+    expect(mockUseJobs.mock.calls.at(-1)[2]).toBe('Pending search');
+  });
+
+  it.each(['anonymous', 'unavailable'])(
+    'maps an initial real provider lookup to the %s Home branch', async (outcome) => {
+      const { AuthProvider, useAuth } = jest.requireActual('../../client/contexts/AuthContext');
+      mockUseAuth.mockImplementation(useAuth);
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: outcome === 'anonymous',
+        json: jest.fn().mockResolvedValue(outcome === 'anonymous'
+          ? { data: { user: null }, error: null }
+          : { data: null, error: 'SERVICE_UNAVAILABLE' }),
+      });
+      let element;
+
+      await act(async () => {
+        element = renderDashboard(React.createElement(AuthProvider, null, React.createElement(Dashboard)));
+      });
+
+      expect(element.querySelector('#applications-heading')).toBeNull();
+      expect(mockUseJobs).not.toHaveBeenCalled();
+      expect(mockUseJobFormModal).not.toHaveBeenCalled();
+      expect(mockRouter.push).not.toHaveBeenCalled();
+      expect(mockRouter.replace).not.toHaveBeenCalled();
+      if (outcome === 'anonymous') {
+        expect(element.querySelector('#home-heading')).toBeTruthy();
+        expect(element.querySelector('[role=alert]')).toBeNull();
+      } else {
+        expect(element.querySelector('#home-heading')).toBeNull();
+        expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
+        await clickAsync(findButtonByText(element, 'Retry session'));
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+        expect(mockRouter.reload).not.toHaveBeenCalled();
+        expect(mockUseJobs).not.toHaveBeenCalled();
+        expect(mockUseJobFormModal).not.toHaveBeenCalled();
+      }
+    }
+  );
+
+  it('retains the draft through failed in-place session retries and restores it on success', async () => {
+    const { AuthProvider, useAuth } = jest.requireActual('../../client/contexts/AuthContext');
+    mockUseAuth.mockImplementation(useAuth);
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    mockRenderRealForms = true;
+    const now = jest.spyOn(Date, 'now').mockReturnValue(100_000);
+    jest.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const authenticatedResponse = {
+      ok: true,
+      json: jest.fn().mockResolvedValue({
+        data: { user: { id: 'user-123', email: 'member@example.com' } }, error: null,
+      }),
+    };
+    global.fetch = jest.fn().mockResolvedValue(authenticatedResponse);
+    let element;
+    await act(async () => {
+      element = renderDashboard(React.createElement(AuthProvider, null, React.createElement(Dashboard)));
+    });
+    click(findButtonByText(element, 'Add Application'));
+    changeInput(element.querySelector('#company'), 'Retained company');
+    mockUseJobs.mockClear();
+    mockUseJobFormModal.mockClear();
+    global.fetch.mockRejectedValueOnce(new Error('Network unavailable'));
+    now.mockReturnValue(130_001);
+
+    await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+
+    expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
+    expect(element.querySelector('#home-heading')).toBeNull();
+    expect(element.querySelector('#applications-heading')).toBeNull();
+    expect(element.querySelector('[data-testid="job-form"]')).toBeNull();
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
+    expect(mockRouter.push).not.toHaveBeenCalled();
+    expect(mockRouter.replace).not.toHaveBeenCalled();
+    let finishRetry;
+    global.fetch.mockReturnValueOnce(new Promise(resolve => { finishRetry = resolve; }));
+    const retryButton = findButtonByText(element, 'Retry session');
+    const callsBeforeRetry = global.fetch.mock.calls.length;
+    await clickAsync(retryButton);
+    expect(retryButton.disabled).toBe(true);
+    expect(retryButton.textContent).toBe('Checking session...');
+    expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    await clickAsync(retryButton);
+    expect(global.fetch).toHaveBeenCalledTimes(callsBeforeRetry + 1);
+    await act(async () => finishRetry({ ok: false, status: 503 }));
+    expect(findButtonByText(element, 'Retry session').disabled).toBe(false);
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
+
+    await clickAsync(findButtonByText(element, 'Retry session'));
+
+    expect(element.querySelector('#applications-heading')).toBeTruthy();
+    expect(element.querySelector('[role=alert]')).toBeNull();
+    expect(element.querySelector('#company').value).toBe('Retained company');
+    expect(mockRouter.reload).not.toHaveBeenCalled();
+  });
+
+  it.each(['add', 'edit'])('retains the actual %s draft through a pause and clears it on explicit close', (mode) => {
+    mockRenderRealForms = true;
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    const user = { id: 'user-123' };
+    const job = { id: 'job-1', company: 'Original', position: 'Engineer', status: 'applied' };
+    mockUseJobs.mockReturnValue({ ...buildJobsState(null), jobs: [job], allJobs: [job] });
+    const element = renderDashboard();
+    if (mode === 'add') click(findButtonByText(element, 'Add Application'));
+    else act(() => mockLatestJobTableProps.onEdit(job));
+    const field = mode === 'add' ? '#company' : '#edit-company';
+    changeInput(element.querySelector(field), 'Unsaved company');
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector(field)).toBeNull();
+    expect(document.body.style.overflow).toBe('');
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector(field).value).toBe('Unsaved company');
+    click(findButtonByText(element, 'Cancel'));
+    if (mode === 'add') click(findButtonByText(element, 'Add Application'));
+    else act(() => mockLatestJobTableProps.onEdit(job));
+    expect(element.querySelector(field).value).toBe(mode === 'add' ? '' : 'Original');
+  });
+
+  it.each(['anonymous', 'signed_out_local', 'different-account'])(
+    'clears retained drafts and filters after %s, even if the old account returns', (transition) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      const user = { id: 'user-123' };
+      const element = renderDashboard();
+      click(findButtonByText(element, 'Add Application'));
+      changeInput(element.querySelector('#company'), 'Private draft');
+      act(() => mockLatestSidebarProps.onSalaryFilterMinChange(60000));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+
+      mockUseAuth.mockReturnValue(transition === 'different-account'
+        ? { user: { id: 'user-456' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true }
+        : { user: null, loading: false, authStatus: transition, canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      act(() => root.render(React.createElement(Dashboard)));
+
+      expect(element.querySelector('#company')).toBeNull();
+      expect(mockLatestSidebarProps.salaryFilterMin).toBeNull();
+      click(findButtonByText(element, 'Add Application'));
+      expect(element.querySelector('#company').value).toBe('');
+    }
+  );
+
+  it.each(['before recovery', 'after recovery'])(
+    'reconciles an Add committed %s without resubmitting the retained draft', async (timing) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+      const committedJob = { id: 'created-job', company: 'Saved company', position: 'Engineer', status: 'applied' };
+      let jobs = [];
+      mockApiGet.mockImplementation(async () => ({ data: { data: { data: jobs, count: jobs.length } }, error: null }));
+      let finishSave;
+      mockApiPost.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+      const user = { id: 'user-123' };
+      const element = renderDashboard();
+      await act(async () => {});
+      click(findButtonByText(element, 'Add Application'));
+      changeInput(element.querySelector('#company'), committedJob.company);
+      changeInput(element.querySelector('#position'), committedJob.position);
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit(committedJob); });
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      const readsBeforeRecovery = mockApiGet.mock.calls.length;
+      if (timing === 'before recovery') {
+        await act(async () => {
+          jobs = [committedJob];
+          finishSave({ data: { data: jobs }, error: null });
+          await pendingSave;
+        });
+        expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRecovery);
+      }
+
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      if (timing === 'after recovery') {
+        expect(mockLatestJobFormProps.saving).toBe(true);
+        act(() => {
+          void mockLatestJobFormProps.onSubmit(committedJob);
+          void mockLatestJobFormProps.onSubmit(committedJob);
+        });
+        expect(mockApiPost).toHaveBeenCalledTimes(1);
+        const readsBeforeCompletion = mockApiGet.mock.calls.length;
+        await act(async () => {
+          jobs = [committedJob];
+          finishSave({ data: { data: jobs }, error: null });
+          await pendingSave;
+        });
+        expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeCompletion + 1);
+      }
+
+      expect(element.querySelector('#company')).toBeNull();
+      expect(mockLatestJobTableProps.jobs).toEqual([committedJob]);
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+      click(findButtonByText(element, 'Add Application'));
+      expect(element.querySelector('#company').value).toBe('');
+    }
+  );
+
+  it.each(['before recovery', 'after recovery'])(
+    'refreshes a canceled Add committed %s on the replacement page', async (timing) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+      const committedJob = { id: 'canceled-job', company: 'Saved company', position: 'Engineer', status: 'applied' };
+      let jobs = [];
+      mockApiGet.mockImplementation(async () => ({ data: { data: { data: jobs, count: jobs.length } }, error: null }));
+      let finishSave;
+      mockApiPost.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+      const user = { id: 'user-123' };
+      const element = renderDashboard();
+      await act(async () => {});
+      click(findButtonByText(element, 'Add Application'));
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit(committedJob); });
+      click(findButtonByText(element.querySelector('form'), 'Cancel'));
+
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      const readsWhilePaused = mockApiGet.mock.calls.length;
+      if (timing === 'before recovery') {
+        await act(async () => {
+          jobs = [committedJob];
+          finishSave({ data: { data: jobs }, error: null });
+          await pendingSave;
+        });
+        expect(mockApiGet).toHaveBeenCalledTimes(readsWhilePaused);
+      }
+
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      expect(mockApiGet).toHaveBeenCalledTimes(readsWhilePaused + 1);
+      click(findButtonByText(element, 'Add Application'));
+      changeInput(element.querySelector('#company'), 'Replacement company');
+      if (timing === 'after recovery') {
+        expect(element.textContent).toContain('No job applications yet.');
+        const readsBeforeCompletion = mockApiGet.mock.calls.length;
+        await act(async () => {
+          jobs = [committedJob];
+          finishSave({ data: { data: jobs }, error: null });
+          await pendingSave;
+        });
+        expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeCompletion + 1);
+      }
+
+      expect(mockLatestJobTableProps.jobs).toEqual([committedJob]);
+      expect(element.querySelector('#company').value).toBe('Replacement company');
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each([1, 2])(
+    'retries %i stale Adds immediately when a concurrent Add invalidates their pending list read', async (staleCount) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+      const user = { id: 'user-123' };
+      let jobs = [];
+      mockApiGet.mockImplementation(async () => ({ data: { data: { data: jobs, count: jobs.length } }, error: null }));
+      const staleAdds = [];
+      const element = renderDashboard();
+      await act(async () => {});
+      for (let index = 0; index < staleCount; index += 1) {
+        const job = { id: `old-${index}`, company: `Old company ${index}`, position: 'Engineer', status: 'applied' };
+        let finishSave;
+        mockApiPost.mockReturnValueOnce(new Promise(resolve => { finishSave = resolve; }));
+        click(findButtonByText(element, 'Add Application'));
+        let pendingSave;
+        act(() => { pendingSave = mockLatestJobFormProps.onSubmit(job); });
+        staleAdds.push({ job, finishSave, pendingSave });
+        click(findButtonByText(element.querySelector('form'), 'Cancel'));
+        mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+        act(() => root.render(React.createElement(Dashboard)));
+        mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+        await act(async () => root.render(React.createElement(Dashboard)));
+      }
+
+      const newJob = { id: 'new-job', company: 'New company', position: 'Engineer', status: 'applied' };
+      let finishNewSave;
+      mockApiPost.mockReturnValueOnce(new Promise(resolve => { finishNewSave = resolve; }));
+      click(findButtonByText(element, 'Add Application'));
+      let pendingNewSave;
+      act(() => { pendingNewSave = mockLatestJobFormProps.onSubmit(newJob); });
+
+      let finishListRead;
+      mockApiGet.mockReturnValueOnce(new Promise(resolve => { finishListRead = resolve; }));
+      const readsBeforeReconciliation = mockApiGet.mock.calls.length;
+      for (const { job, finishSave, pendingSave } of staleAdds) {
+        await act(async () => {
+          jobs = [job, ...jobs];
+          finishSave({ data: { data: [job] }, error: null });
+          await pendingSave;
+        });
+      }
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeReconciliation + 1);
+
+      await act(async () => {
+        jobs = [newJob, ...jobs];
+        finishNewSave({ data: { data: [newJob], storageSummary: { status: 'terminal_free' } }, error: null });
+        await pendingNewSave;
+      });
+      expect(mockLatestJobTableProps.jobs).toEqual([newJob]);
+      expect(element.querySelector('#company')).toBeNull();
+      const retryButton = findButtonByText(element, 'Retry loading applications');
+      expect(retryButton.disabled).toBe(false);
+      let finishRetry;
+      mockApiGet.mockReturnValueOnce(new Promise(resolve => { finishRetry = resolve; }));
+      act(() => {
+        retryButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        retryButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeReconciliation + 2);
+      expect(mockApiGet).toHaveBeenLastCalledWith('/api');
+      expect(findButtonByText(element, 'Retry loading applications').disabled).toBe(true);
+
+      if (staleCount === 1) {
+        await act(async () => {
+          finishListRead({ data: { data: { data: [staleAdds[0].job], count: 1 } }, error: null });
+        });
+        expect(findButtonByText(element, 'Retry loading applications').disabled).toBe(true);
+        expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeReconciliation + 2);
+      }
+      await act(async () => finishRetry({ data: { data: { data: jobs, count: jobs.length } }, error: null }));
+      if (staleCount === 2) {
+        await act(async () => {
+          finishListRead({ data: { data: { data: [staleAdds[0].job], count: 1 } }, error: null });
+        });
+      }
+
+      expect(mockLatestJobTableProps.jobs).toEqual(jobs);
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeReconciliation + 2);
+      expect(mockApiPost).toHaveBeenCalledTimes(staleCount + 1);
+      expect(findButtonByText(element, 'Retry loading applications')).toBeUndefined();
+      expect(element.querySelector('#company')).toBeNull();
+    }
+  );
+
+  it.each(['unavailable', 'signed_out_local', 'different-account', 'read failure'])(
+    'guards pending Add reconciliation across %s', async (transition) => {
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      const user = { id: 'user-123' };
+      const jobsState = buildJobsState(null);
+      const replacementJobsState = buildJobsState(null);
+      replacementJobsState.refetch.mockResolvedValue({ success: true });
+      let finishSave;
+      let finishRead;
+      jobsState.addJob.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+      jobsState.refetch.mockReturnValue(new Promise(resolve => { finishRead = resolve; }));
+      mockUseJobs.mockReturnValue(jobsState);
+      const element = renderDashboard();
+      click(findButtonByText(element, 'Add Application'));
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit({ company: 'Saved company' }); });
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      act(() => root.render(React.createElement(Dashboard)));
+      await act(async () => {
+        finishSave({ success: false, stale: true, data: { id: 'saved-job', company: 'Saved company' } });
+        await pendingSave;
+      });
+      expect(jobsState.refetch).toHaveBeenCalledTimes(1);
+
+      if (transition !== 'read failure') {
+        mockUseJobs.mockReturnValue(replacementJobsState);
+        mockUseAuth.mockReturnValue(transition === 'different-account'
+          ? { user: { id: 'user-456' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true }
+          : { user: transition === 'unavailable' ? user : null, loading: false, authStatus: transition, canPerformUserWork: false });
+        act(() => root.render(React.createElement(Dashboard)));
+      }
+      await act(async () => {
+        finishRead(transition === 'read failure'
+          ? { success: false, error: 'Unable to load applications' }
+          : { success: false, stale: true });
+      });
+      expect(jobsState.refetch).toHaveBeenCalledTimes(1);
+      expect(replacementJobsState.refetch).not.toHaveBeenCalled();
+
+      if (transition === 'read failure') {
+        mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+        act(() => root.render(React.createElement(Dashboard)));
+        mockUseJobs.mockReturnValue(replacementJobsState);
+      }
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      const expectedRefreshes = transition === 'unavailable' || transition === 'read failure' ? 1 : 0;
+      expect(replacementJobsState.refetch).toHaveBeenCalledTimes(expectedRefreshes);
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      expect(replacementJobsState.refetch).toHaveBeenCalledTimes(expectedRefreshes);
+    }
+  );
+
+  it('allows retrying a retained Add after a failed pre-pause request settles', async () => {
+    mockRenderRealForms = true;
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+    mockApiGet.mockResolvedValue({ data: { data: { data: [], count: 0 } }, error: null });
+    let finishSave;
+    mockApiPost.mockReturnValueOnce(new Promise(resolve => { finishSave = resolve; }));
+    const user = { id: 'user-123' };
+    const element = renderDashboard();
+    await act(async () => {});
+    click(findButtonByText(element, 'Add Application'));
+    changeInput(element.querySelector('#company'), 'Retry company');
+    let pendingSave;
+    act(() => { pendingSave = mockLatestJobFormProps.onSubmit({ company: 'Retry company' }); });
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    act(() => root.render(React.createElement(Dashboard)));
+    await act(async () => {
+      finishSave({ data: null, error: 'Unable to add application' });
+      await pendingSave;
+    });
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    await act(async () => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('#company').value).toBe('Retry company');
+    expect(mockLatestJobFormProps.saving).toBe(false);
+    mockApiPost.mockResolvedValueOnce({ data: { data: [{ id: 'retry-job', company: 'Retry company' }] }, error: null });
+    await act(async () => mockLatestJobFormProps.onSubmit({ company: 'Retry company' }));
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(element.querySelector('#company')).toBeNull();
+  });
+
+  it.each(['signed_out_local', 'different-account'])(
+    'discards a pending Add after %s without affecting a new draft', async (transition) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      let finishSave;
+      const jobsState = buildJobsState(null);
+      jobsState.addJob.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+      mockUseJobs.mockReturnValue(jobsState);
+      const element = renderDashboard();
+      click(findButtonByText(element, 'Add Application'));
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit({ company: 'Old account' }); });
+      mockUseAuth.mockReturnValue(transition === 'different-account'
+        ? { user: { id: 'user-456' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true }
+        : { user: null, loading: false, authStatus: transition, canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      if (transition === 'signed_out_local') {
+        mockUseAuth.mockReturnValue({ user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+        act(() => root.render(React.createElement(Dashboard)));
+      }
+      click(findButtonByText(element, 'Add Application'));
+      changeInput(element.querySelector('#company'), 'New draft');
+      expect(mockLatestJobFormProps.saving).toBe(false);
+      await act(async () => {
+        finishSave({ success: false, stale: true, data: { id: 'old-job', company: 'Old account' } });
+        await pendingSave;
+      });
+      expect(element.querySelector('#company').value).toBe('New draft');
+      expect(jobsState.refetch).not.toHaveBeenCalled();
+    }
+  );
+
+  it('refetches a detached stale Add once while mounted without erasing a replacement draft', async () => {
+    mockRenderRealForms = true;
+    mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    let finishSave;
+    const jobsState = buildJobsState(null);
+    jobsState.refetch.mockResolvedValue({ success: true });
+    jobsState.addJob.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
+    mockUseJobs.mockReturnValue(jobsState);
+    const user = { id: 'user-123' };
+    const element = renderDashboard();
+    click(findButtonByText(element, 'Add Application'));
+    changeInput(element.querySelector('#company'), 'Unsaved company');
+    let pendingSave;
+    act(() => { pendingSave = mockLatestJobFormProps.onSubmit({ company: 'Unsaved company' }); });
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    act(() => root.render(React.createElement(Dashboard)));
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    act(() => root.render(React.createElement(Dashboard)));
+    click(findButtonByText(element.querySelector('form'), 'Cancel'));
+    click(findButtonByText(element, 'Add Application'));
+    changeInput(element.querySelector('#company'), 'Replacement company');
+    await act(async () => {
+      finishSave({ success: false, stale: true, data: { id: 'saved-job', company: 'Unsaved company' } });
+      await pendingSave;
+    });
+    expect(element.querySelector('#company').value).toBe('Replacement company');
+    expect(jobsState.refetch).toHaveBeenCalledTimes(1);
+
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+    act(() => root.render(React.createElement(Dashboard)));
+    mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+    act(() => root.render(React.createElement(Dashboard)));
+    expect(element.querySelector('#company').value).toBe('Replacement company');
+    expect(jobsState.refetch).toHaveBeenCalledTimes(1);
+    expect(jobsState.addJob).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['before recovery', 'after recovery'])(
+    'keeps GET-only reconciliation available after dismissing an error for an Add committed %s', async (timing) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+      mockApiGet.mockResolvedValue({ data: { data: { data: [], count: 0 } }, error: null });
+      const committedJob = { id: 'saved-job', company: 'Saved company', position: 'Engineer', status: 'applied' };
+      let finishSave;
+      mockApiPost.mockReturnValueOnce(new Promise(resolve => { finishSave = resolve; }));
+      const user = { id: 'user-123' };
+      const element = renderDashboard();
+      await act(async () => {});
+      click(findButtonByText(element, 'Add Application'));
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit(committedJob); });
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      if (timing === 'before recovery') {
+        await act(async () => {
+          finishSave({ data: { data: [committedJob] }, error: null });
+          await pendingSave;
+        });
+        mockApiGet.mockResolvedValueOnce({ data: null, error: 'Unable to load applications' });
+      }
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      if (timing === 'after recovery') {
+        mockApiGet.mockResolvedValueOnce({ data: null, error: 'Unable to load applications' });
+        await act(async () => {
+          finishSave({ data: { data: [committedJob] }, error: null });
+          await pendingSave;
+        });
+      }
+      expect(element.querySelector('#company')).toBeNull();
+      expect(element.querySelector('[role=alert]').textContent).toContain('Failed to load jobs.');
+      click(findButtonByText(element, 'Dismiss'));
+      expect(element.querySelector('[role=alert]')).toBeNull();
+      const retryButton = findButtonByText(element, 'Retry loading applications');
+      expect(retryButton).toBeTruthy();
+      expect(retryButton.type).toBe('button');
+      const readsBeforeRetry = mockApiGet.mock.calls.length;
+      let finishRetry;
+      mockApiGet.mockReturnValueOnce(new Promise(resolve => { finishRetry = resolve; }));
+      act(() => {
+        retryButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        retryButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRetry + 1);
+      expect(mockApiGet).toHaveBeenLastCalledWith('/api');
+      expect(findButtonByText(element, 'Retry loading applications').disabled).toBe(true);
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+      expect(element.querySelector('#company')).toBeNull();
+      await act(async () => finishRetry({ data: null, error: 'Still unavailable' }));
+      mockApiGet.mockResolvedValue({ data: { data: { data: [committedJob], count: 1 } }, error: null });
+      await clickAsync(findButtonByText(element, 'Retry loading applications'));
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRetry + 2);
+      expect(mockLatestJobTableProps.jobs).toEqual([committedJob]);
+      expect(element.querySelector('[role=alert]')).toBeNull();
+      expect(findButtonByText(element, 'Retry loading applications')).toBeUndefined();
+      expect(element.querySelector('#company')).toBeNull();
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRetry + 3);
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+      expect(element.querySelector('#company')).toBeNull();
+    }
+  );
 
   it('renders Dismiss as a non-submitting button and clears the current error', () => {
     const jobsState = buildJobsState({
@@ -900,7 +1668,7 @@ describe('Dashboard billing entry integration', () => {
     expect(jobsState.addJob).toHaveBeenCalledWith({ company: 'Acme', position: 'Engineer' });
     expect(element.querySelector('[data-testid=job-form]')).toBeNull();
     expect(document.activeElement).toBe(addTrigger);
-    expect(mockLatestJobFormProps.saving).toBe(false);
+    expect(addTrigger.disabled).toBe(false);
   });
 
   it('keeps focus in Edit when an active save settles after Add cancellation', () => {
