@@ -965,7 +965,7 @@ describe('Dashboard billing entry integration', () => {
   );
 
   it.each([1, 2])(
-    'reconciles %i stale Adds when a concurrent Add invalidates their list read', async (staleCount) => {
+    'retries %i stale Adds immediately when a concurrent Add invalidates their pending list read', async (staleCount) => {
       mockRenderRealForms = true;
       mockUseJobFormModal.mockImplementation(useControlledJobFormState);
       mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
@@ -1015,13 +1015,38 @@ describe('Dashboard billing entry integration', () => {
         await pendingNewSave;
       });
       expect(mockLatestJobTableProps.jobs).toEqual([newJob]);
-      await act(async () => {
-        finishListRead({ data: { data: { data: [staleAdds[0].job], count: 1 } }, error: null });
+      expect(element.querySelector('#company')).toBeNull();
+      const retryButton = findButtonByText(element, 'Retry loading applications');
+      expect(retryButton.disabled).toBe(false);
+      let finishRetry;
+      mockApiGet.mockReturnValueOnce(new Promise(resolve => { finishRetry = resolve; }));
+      act(() => {
+        retryButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        retryButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       });
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeReconciliation + 2);
+      expect(mockApiGet).toHaveBeenLastCalledWith('/api');
+      expect(findButtonByText(element, 'Retry loading applications').disabled).toBe(true);
+
+      if (staleCount === 1) {
+        await act(async () => {
+          finishListRead({ data: { data: { data: [staleAdds[0].job], count: 1 } }, error: null });
+        });
+        expect(findButtonByText(element, 'Retry loading applications').disabled).toBe(true);
+        expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeReconciliation + 2);
+      }
+      await act(async () => finishRetry({ data: { data: { data: jobs, count: jobs.length } }, error: null }));
+      if (staleCount === 2) {
+        await act(async () => {
+          finishListRead({ data: { data: { data: [staleAdds[0].job], count: 1 } }, error: null });
+        });
+      }
 
       expect(mockLatestJobTableProps.jobs).toEqual(jobs);
       expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeReconciliation + 2);
       expect(mockApiPost).toHaveBeenCalledTimes(staleCount + 1);
+      expect(findButtonByText(element, 'Retry loading applications')).toBeUndefined();
+      expect(element.querySelector('#company')).toBeNull();
     }
   );
 

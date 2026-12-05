@@ -117,6 +117,7 @@ export default function DashboardPage() {
     deleteJob,
     refreshStorageSummary,
     refetch,
+    isJobsFetchPending,
     currentPage,
     totalCount,
     totalJobs,
@@ -124,7 +125,7 @@ export default function DashboardPage() {
     pageSize,
     goToPage,
   } = useJobs(user?.id, statusFilter, searchQuery, salaryFilterMin, salaryFilterMax, selectedDates);
-  const { refreshJobsForSubmission, retryJobsRefresh, hasPendingJobsRefresh } = useDashboardJobsRefresh(refetch);
+  const { refreshJobsForSubmission, retryJobsRefresh, hasPendingJobsRefresh } = useDashboardJobsRefresh(refetch, isJobsFetchPending);
 
   const archivedCount = getStorageCount(storageSummary?.lockedCount);
   const dashboardBillingEntryLoading = loading && !storageSummary;

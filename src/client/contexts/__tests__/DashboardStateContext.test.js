@@ -23,12 +23,15 @@ let root;
 let container;
 let jobs;
 let queueSubmission;
+let retryJobsRefresh;
 const savedJob = { id: 'saved-job', company: 'Saved company', status: 'applied' };
 
 /** Expose real list state and the page's submission callback for race assertions. */
 function Workspace() {
   jobs = useJobs('user-123');
-  queueSubmission = useDashboardJobsRefresh(jobs.refetch).refreshJobsForSubmission;
+  const refresh = useDashboardJobsRefresh(jobs.refetch, jobs.isJobsFetchPending);
+  queueSubmission = refresh.refreshJobsForSubmission;
+  retryJobsRefresh = refresh.retryJobsRefresh;
   return null;
 }
 
@@ -146,6 +149,55 @@ it('retries pending submissions when a concurrent Add supersedes the mount read'
   expect(jobs.allJobs).toEqual([newJob, savedJob]);
   await act(async () => { queueSubmission(submission); });
   expect(mockApiGet).toHaveBeenCalledTimes(3);
+});
+
+/** A superseded runner must neither unlock a live retry nor restart recovery after its failure. */
+it.each(['before', 'after'])('keeps explicit retry ownership when an invalidated read settles %s the retry fails', async (oldTiming) => {
+  await renderWorkspace();
+  const firstSubmission = {};
+  const laterSubmission = {};
+  const oldRead = deferred();
+  const retryRead = deferred();
+  mockApiGet.mockReturnValueOnce(oldRead.promise).mockReturnValueOnce(retryRead.promise);
+  await act(async () => { queueSubmission(firstSubmission); });
+  const newJob = { ...savedJob, id: 'new-job' };
+  mockApiPost.mockResolvedValue({ data: { data: [newJob], storageSummary: { activeCount: 2 } }, error: null });
+  await act(async () => { await jobs.addJob(newJob); });
+  act(() => {
+    retryJobsRefresh();
+    retryJobsRefresh();
+  });
+  expect(mockApiGet).toHaveBeenCalledTimes(3);
+
+  if (oldTiming === 'before') {
+    await act(async () => { oldRead.resolve(jobsResponse([savedJob])); });
+  }
+  await act(async () => {
+    retryJobsRefresh();
+    queueSubmission(laterSubmission);
+  });
+  expect(mockApiGet).toHaveBeenCalledTimes(3);
+  expect(jobs.loading).toBe(true);
+  expect(jobs.allJobs).toEqual([newJob]);
+  await act(async () => { retryRead.resolve({ error: { code: 'FETCH_FAILED' } }); });
+  if (oldTiming === 'after') {
+    await act(async () => { oldRead.resolve(jobsResponse([savedJob])); });
+  }
+  expect(mockApiGet).toHaveBeenCalledTimes(3);
+  expect(jobs.error).toBeTruthy();
+  expect(jobs.allJobs).toEqual([newJob]);
+
+  mockApiGet.mockResolvedValueOnce(jobsResponse([newJob, savedJob]));
+  await act(async () => { retryJobsRefresh(); });
+  expect(jobs.allJobs).toEqual([newJob, savedJob]);
+  expect(jobs.error).toBeNull();
+  await act(async () => {
+    queueSubmission(firstSubmission);
+    queueSubmission(laterSubmission);
+    retryJobsRefresh();
+  });
+  expect(mockApiGet).toHaveBeenCalledTimes(4);
+  expect(mockApiPost).toHaveBeenCalledTimes(1);
 });
 
 /** Both settlement orders must stop automatic recovery while allowing an explicit retry. */
