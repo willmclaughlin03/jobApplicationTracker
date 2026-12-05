@@ -99,7 +99,7 @@ export function useDashboardJobsMountRead(refetch) {
  * refresh for a submission, but observers share pending reads and reconciliation
  * completes only after a successful read. Sign-out/account changes discard it.
  * @param {Function} refetch - The mounted list's existing fetch callback.
- * @returns {Function} Queues reconciliation for the supplied submission.
+ * @returns {object} Submission queue, GET-only retry, and pending-work indicator.
  */
 export function useDashboardJobsRefresh(refetch) {
   const owner = useContext(DashboardStateContext);
@@ -114,11 +114,19 @@ export function useDashboardJobsRefresh(refetch) {
     };
   }, [jobsRefresh, refetch]);
 
-  return useCallback((submission) => {
+  /** Queue a committed submission once; successful shared reads retire it. */
+  const refreshJobsForSubmission = useCallback((submission) => {
     if (jobsRefresh.reconciled.has(submission)) return;
     jobsRefresh.pending.add(submission);
     void refreshPendingAdds(jobsRefresh);
   }, [jobsRefresh]);
+
+  /** Resume failed pending reconciliation through the same read coordinator. */
+  const retryJobsRefresh = useCallback(() => {
+    void refreshPendingAdds(jobsRefresh);
+  }, [jobsRefresh]);
+
+  return { refreshJobsForSubmission, retryJobsRefresh, hasPendingJobsRefresh: jobsRefresh.pending.size > 0 };
 }
 
 /**

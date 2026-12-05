@@ -16,7 +16,7 @@
  * - Re-checks session on tab focus (throttled to 30s) for tab sync
  * - CSRF token primed on mount whenever a session is detected
  */
-import { createContext, useContext, useState, useEffect, useRef } from 'react';
+import { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { z } from 'zod';
 import { supabaseBrowser } from '../lib/supabaseBrowser.js';
 
@@ -59,10 +59,44 @@ export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const [authStatus, setAuthStatus] = useState('loading');
+  const [checkingSession, setCheckingSession] = useState(false);
   const lastSessionCheckRef = useRef(0);
   const sessionGenerationRef = useRef(0);
+  const sessionCheckRef = useRef(null);
+  const activeRef = useRef(true);
+
+  /**
+   * Share one session check across mount, focus, and explicit retries.
+   * Keep identity/status while pending so Home retains the account's draft owner.
+   * Sign-out and provider cleanup invalidate results before they can restore access.
+   * @returns {Promise<void>|undefined} Pending check, or nothing after cleanup.
+   */
+  const retrySession = useCallback(() => {
+    if (!activeRef.current) return;
+    if (sessionCheckRef.current) return sessionCheckRef.current;
+    const generation = sessionGenerationRef.current;
+    lastSessionCheckRef.current = Date.now();
+    setCheckingSession(true);
+    const check = fetchSessionUser().then(({ user: sessionUser, authStatus: sessionStatus }) => {
+      if (generation !== sessionGenerationRef.current) return;
+      if (sessionStatus !== 'unavailable') setUser(sessionUser);
+      setAuthStatus(sessionStatus);
+      setLoading(false);
+      lastSessionCheckRef.current = Date.now();
+      if (sessionUser) {
+        fetch('/api/auth/csrf', { credentials: 'same-origin' }).catch(() => {});
+      }
+    }).finally(() => {
+      if (sessionCheckRef.current !== check) return;
+      sessionCheckRef.current = null;
+      setCheckingSession(false);
+    });
+    sessionCheckRef.current = check;
+    return check;
+  }, []);
 
   useEffect(() => {
+    activeRef.current = true;
     // One-time cleanup: remove stale sb-* keys left in localStorage from the
     // previous Bearer token approach so they don't linger as an XSS target.
     if (typeof window !== 'undefined') {
@@ -72,18 +106,7 @@ export function AuthProvider({ children }) {
     }
 
     // Check active session on mount via server endpoint
-    const initialSessionGeneration = sessionGenerationRef.current;
-    fetchSessionUser().then(({ user: sessionUser, authStatus: sessionStatus }) => {
-      if (initialSessionGeneration !== sessionGenerationRef.current) return;
-      if (sessionStatus !== 'unavailable') setUser(sessionUser);
-      setAuthStatus(sessionStatus);
-      setLoading(false);
-      lastSessionCheckRef.current = Date.now();
-      // Prime the CSRF cookie so state-changing requests work immediately
-      if (sessionUser) {
-        fetch('/api/auth/csrf', { credentials: 'same-origin' }).catch(() => {});
-      }
-    });
+    void retrySession();
 
     /**
      * Recheck visible tabs at most every 30s for sign-out, expiry, or recovery.
@@ -93,24 +116,18 @@ export function AuthProvider({ children }) {
       if (document.visibilityState !== 'visible') return;
       if (Date.now() - lastSessionCheckRef.current < SESSION_REFETCH_THROTTLE_MS) return;
 
-      lastSessionCheckRef.current = Date.now();
-      const sessionGeneration = sessionGenerationRef.current;
-      fetchSessionUser().then(({ user: sessionUser, authStatus: sessionStatus }) => {
-        if (sessionGeneration !== sessionGenerationRef.current) return;
-        if (sessionStatus !== 'unavailable') setUser(sessionUser);
-        setAuthStatus(sessionStatus);
-        if (sessionUser) {
-          fetch('/api/auth/csrf', { credentials: 'same-origin' }).catch(() => {});
-        }
-      });
+      void retrySession();
     }
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
+      activeRef.current = false;
+      sessionGenerationRef.current += 1;
+      sessionCheckRef.current = null;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, []);
+  }, [retrySession]);
 
   /**
    * Initiates Google OAuth sign-in via browser redirect
@@ -170,6 +187,8 @@ export function AuthProvider({ children }) {
 
     // Invalidate every lookup started before sign-out settled, including during its request.
     sessionGenerationRef.current += 1;
+    sessionCheckRef.current = null;
+    setCheckingSession(false);
     // Clear client state and finish loading even when the initial lookup is still pending.
     setUser(null);
     setAuthStatus('anonymous');
@@ -182,6 +201,8 @@ export function AuthProvider({ children }) {
     user,
     loading,
     authStatus,
+    checkingSession,
+    retrySession,
     canPerformUserWork: authStatus === 'authenticated' && Boolean(user?.id),
     signInWithOAuth,
     signOut,

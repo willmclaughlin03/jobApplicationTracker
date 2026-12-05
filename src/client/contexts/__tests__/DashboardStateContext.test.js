@@ -28,7 +28,7 @@ const savedJob = { id: 'saved-job', company: 'Saved company', status: 'applied' 
 /** Expose real list state and the page's submission callback for race assertions. */
 function Workspace() {
   jobs = useJobs('user-123');
-  queueSubmission = useDashboardJobsRefresh(jobs.refetch);
+  queueSubmission = useDashboardJobsRefresh(jobs.refetch).refreshJobsForSubmission;
   return null;
 }
 

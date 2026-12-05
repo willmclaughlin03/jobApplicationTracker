@@ -28,6 +28,7 @@ const mockUseAuth = jest.fn();
 const mockUseJobs = jest.fn();
 const mockUseJobFormModal = jest.fn();
 const mockSignOut = jest.fn();
+const mockRetrySession = jest.fn();
 const mockToggleAddForm = jest.fn();
 const mockApiGet = jest.fn();
 const mockApiPost = jest.fn();
@@ -619,6 +620,7 @@ describe('Dashboard billing entry integration', () => {
       authStatus: 'unavailable',
       canPerformUserWork: false,
       signOut: mockSignOut,
+      retrySession: mockRetrySession,
     });
 
     const element = renderDashboard();
@@ -628,8 +630,9 @@ describe('Dashboard billing entry integration', () => {
     expect(element.querySelector('#applications-heading')).toBeNull();
     expect(element.querySelector('#home-heading')).toBeNull();
     expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
-    click(findButtonByText(element, 'Reload page'));
-    expect(mockRouter.reload).toHaveBeenCalledTimes(1);
+    click(findButtonByText(element, 'Retry session'));
+    expect(mockRetrySession).toHaveBeenCalledTimes(1);
+    expect(mockRouter.reload).not.toHaveBeenCalled();
   });
 
   it('does not start private data hooks while session authority is unavailable', () => {
@@ -731,16 +734,20 @@ describe('Dashboard billing entry integration', () => {
       } else {
         expect(element.querySelector('#home-heading')).toBeNull();
         expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
-        click(findButtonByText(element, 'Reload page'));
-        expect(mockRouter.reload).toHaveBeenCalledTimes(1);
+        await clickAsync(findButtonByText(element, 'Retry session'));
+        expect(global.fetch).toHaveBeenCalledTimes(2);
+        expect(mockRouter.reload).not.toHaveBeenCalled();
+        expect(mockUseJobs).not.toHaveBeenCalled();
+        expect(mockUseJobFormModal).not.toHaveBeenCalled();
       }
     }
   );
 
-  it('pauses Home after a real provider focus failure and restores the same account form', async () => {
+  it('retains the draft through failed in-place session retries and restores it on success', async () => {
     const { AuthProvider, useAuth } = jest.requireActual('../../client/contexts/AuthContext');
     mockUseAuth.mockImplementation(useAuth);
     mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+    mockRenderRealForms = true;
     const now = jest.spyOn(Date, 'now').mockReturnValue(100_000);
     jest.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
     const authenticatedResponse = {
@@ -755,7 +762,7 @@ describe('Dashboard billing entry integration', () => {
       element = renderDashboard(React.createElement(AuthProvider, null, React.createElement(Dashboard)));
     });
     click(findButtonByText(element, 'Add Application'));
-    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+    changeInput(element.querySelector('#company'), 'Retained company');
     mockUseJobs.mockClear();
     mockUseJobFormModal.mockClear();
     global.fetch.mockRejectedValueOnce(new Error('Network unavailable'));
@@ -771,15 +778,28 @@ describe('Dashboard billing entry integration', () => {
     expect(mockUseJobFormModal).not.toHaveBeenCalled();
     expect(mockRouter.push).not.toHaveBeenCalled();
     expect(mockRouter.replace).not.toHaveBeenCalled();
-    click(findButtonByText(element, 'Reload page'));
-    expect(mockRouter.reload).toHaveBeenCalledTimes(1);
+    let finishRetry;
+    global.fetch.mockReturnValueOnce(new Promise(resolve => { finishRetry = resolve; }));
+    const retryButton = findButtonByText(element, 'Retry session');
+    const callsBeforeRetry = global.fetch.mock.calls.length;
+    await clickAsync(retryButton);
+    expect(retryButton.disabled).toBe(true);
+    expect(retryButton.textContent).toBe('Checking session...');
+    expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    await clickAsync(retryButton);
+    expect(global.fetch).toHaveBeenCalledTimes(callsBeforeRetry + 1);
+    await act(async () => finishRetry({ ok: false, status: 503 }));
+    expect(findButtonByText(element, 'Retry session').disabled).toBe(false);
+    expect(mockUseJobs).not.toHaveBeenCalled();
+    expect(mockUseJobFormModal).not.toHaveBeenCalled();
 
-    now.mockReturnValue(160_002);
-    await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+    await clickAsync(findButtonByText(element, 'Retry session'));
 
     expect(element.querySelector('#applications-heading')).toBeTruthy();
     expect(element.querySelector('[role=alert]')).toBeNull();
-    expect(element.querySelector('[data-testid="job-form"]')).toBeTruthy();
+    expect(element.querySelector('#company').value).toBe('Retained company');
+    expect(mockRouter.reload).not.toHaveBeenCalled();
   });
 
   it.each(['add', 'edit'])('retains the actual %s draft through a pause and clears it on explicit close', (mode) => {
@@ -1131,6 +1151,7 @@ describe('Dashboard billing entry integration', () => {
     mockUseJobFormModal.mockImplementation(useControlledJobFormState);
     let finishSave;
     const jobsState = buildJobsState(null);
+    jobsState.refetch.mockResolvedValue({ success: true });
     jobsState.addJob.mockReturnValue(new Promise(resolve => { finishSave = resolve; }));
     mockUseJobs.mockReturnValue(jobsState);
     const user = { id: 'user-123' };
@@ -1159,7 +1180,73 @@ describe('Dashboard billing entry integration', () => {
     mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
     act(() => root.render(React.createElement(Dashboard)));
     expect(element.querySelector('#company').value).toBe('Replacement company');
+    expect(jobsState.refetch).toHaveBeenCalledTimes(1);
+    expect(jobsState.addJob).toHaveBeenCalledTimes(1);
   });
+
+  it.each(['before recovery', 'after recovery'])(
+    'retries only the list GET when a stale Add committed %s cannot be reconciled', async (timing) => {
+      mockRenderRealForms = true;
+      mockUseJobFormModal.mockImplementation(useControlledJobFormState);
+      mockUseJobs.mockImplementation(jest.requireActual('../../client/hooks/useJobs').useJobs);
+      mockApiGet.mockResolvedValue({ data: { data: { data: [], count: 0 } }, error: null });
+      const committedJob = { id: 'saved-job', company: 'Saved company', position: 'Engineer', status: 'applied' };
+      let finishSave;
+      mockApiPost.mockReturnValueOnce(new Promise(resolve => { finishSave = resolve; }));
+      const user = { id: 'user-123' };
+      const element = renderDashboard();
+      await act(async () => {});
+      click(findButtonByText(element, 'Add Application'));
+      let pendingSave;
+      act(() => { pendingSave = mockLatestJobFormProps.onSubmit(committedJob); });
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      if (timing === 'before recovery') {
+        await act(async () => {
+          finishSave({ data: { data: [committedJob] }, error: null });
+          await pendingSave;
+        });
+        mockApiGet.mockResolvedValueOnce({ data: null, error: 'Unable to load applications' });
+      }
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      if (timing === 'after recovery') {
+        mockApiGet.mockResolvedValueOnce({ data: null, error: 'Unable to load applications' });
+        await act(async () => {
+          finishSave({ data: { data: [committedJob] }, error: null });
+          await pendingSave;
+        });
+      }
+      expect(element.querySelector('#company')).toBeNull();
+      const retryButton = findButtonByText(element, 'Retry loading applications');
+      expect(retryButton.type).toBe('button');
+      const readsBeforeRetry = mockApiGet.mock.calls.length;
+      let finishRetry;
+      mockApiGet.mockReturnValueOnce(new Promise(resolve => { finishRetry = resolve; }));
+      act(() => {
+        retryButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        retryButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRetry + 1);
+      expect(mockApiGet).toHaveBeenLastCalledWith('/api');
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+      expect(element.querySelector('#company')).toBeNull();
+      await act(async () => finishRetry({ data: null, error: 'Still unavailable' }));
+      mockApiGet.mockResolvedValue({ data: { data: { data: [committedJob], count: 1 } }, error: null });
+      await clickAsync(findButtonByText(element, 'Retry loading applications'));
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRetry + 2);
+      expect(mockLatestJobTableProps.jobs).toEqual([committedJob]);
+      expect(element.querySelector('[role=alert]')).toBeNull();
+      expect(element.querySelector('#company')).toBeNull();
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'unavailable', canPerformUserWork: false });
+      act(() => root.render(React.createElement(Dashboard)));
+      mockUseAuth.mockReturnValue({ user, loading: false, authStatus: 'authenticated', canPerformUserWork: true });
+      await act(async () => root.render(React.createElement(Dashboard)));
+      expect(mockApiGet).toHaveBeenCalledTimes(readsBeforeRetry + 3);
+      expect(mockApiPost).toHaveBeenCalledTimes(1);
+      expect(element.querySelector('#company')).toBeNull();
+    }
+  );
 
   it('renders Dismiss as a non-submitting button and clears the current error', () => {
     const jobsState = buildJobsState({

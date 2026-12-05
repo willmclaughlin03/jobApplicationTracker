@@ -124,7 +124,7 @@ export default function DashboardPage() {
     pageSize,
     goToPage,
   } = useJobs(user?.id, statusFilter, searchQuery, salaryFilterMin, salaryFilterMax, selectedDates);
-  const refreshJobsForSubmission = useDashboardJobsRefresh(refetch);
+  const { refreshJobsForSubmission, retryJobsRefresh, hasPendingJobsRefresh } = useDashboardJobsRefresh(refetch);
 
   const archivedCount = getStorageCount(storageSummary?.lockedCount);
   const dashboardBillingEntryLoading = loading && !storageSummary;
@@ -477,6 +477,16 @@ export default function DashboardPage() {
             className="mb-5 mt-4 flex flex-col gap-3 rounded-dashboard-panel border border-red-400/55 bg-red-500/10 px-4 py-3 text-red-100 sm:flex-row sm:items-center sm:justify-between"
           >
             <span className="text-sm leading-6">{error.message}</span>
+            {hasPendingJobsRefresh && (
+              <button
+                type="button"
+                onClick={retryJobsRefresh}
+                disabled={loading}
+                className="dashboard-focus-ring inline-flex min-h-9 shrink-0 items-center justify-center self-start rounded-dashboard-control border border-red-400/50 bg-red-500/10 px-3 py-2 text-sm font-medium text-red-100 transition-colors hover:bg-red-500/20 sm:self-auto"
+              >
+                Retry loading applications
+              </button>
+            )}
             <button
               type="button"
               onClick={clearError}
