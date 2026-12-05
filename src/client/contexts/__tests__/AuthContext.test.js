@@ -193,6 +193,73 @@ describe('AuthProvider session availability', () => {
     expect(global.fetch).toHaveBeenCalledTimes(4);
   });
 
+  it('shares an explicit retry with repeat clicks and focus while retaining unavailable identity', async () => {
+    global.fetch.mockResolvedValueOnce(sessionResponse(sessionUser));
+    await renderProvider();
+    queueSessionFailure('network');
+    await focusAt(130_001);
+    const previousUser = latestAuth.user;
+    const lookup = deferredRequest();
+    global.fetch.mockReturnValueOnce(lookup.promise);
+    let pending;
+    act(() => {
+      pending = latestAuth.retrySession();
+      expect(latestAuth.retrySession()).toBe(pending);
+    });
+    await focusAt(160_002);
+    expect(global.fetch).toHaveBeenCalledTimes(4);
+    expect(latestAuth).toMatchObject({
+      user: sessionUser, loading: false, authStatus: 'unavailable',
+      canPerformUserWork: false, checkingSession: true,
+    });
+    expect(latestAuth.user).toBe(previousUser);
+    await act(async () => {
+      lookup.reject(new Error('Still unavailable'));
+      await pending;
+    });
+    expect(latestAuth.user).toBe(previousUser);
+    expect(latestAuth).toMatchObject({ authStatus: 'unavailable', checkingSession: false });
+    global.fetch.mockResolvedValueOnce(sessionResponse(sessionUser));
+    await act(async () => latestAuth.retrySession());
+    expect(latestAuth).toMatchObject({
+      user: sessionUser, authStatus: 'authenticated', canPerformUserWork: true, checkingSession: false,
+    });
+  });
+
+  it.each([null, { ...sessionUser, id: 'next-user' }])(
+    'accepts confirmed identity changes from an explicit retry: %j', async (nextUser) => {
+      global.fetch.mockResolvedValueOnce(sessionResponse(sessionUser));
+      await renderProvider();
+      queueSessionFailure('network');
+      await focusAt(130_001);
+      global.fetch.mockResolvedValueOnce(sessionResponse(nextUser));
+      await act(async () => latestAuth.retrySession());
+      expect(latestAuth).toMatchObject({
+        user: nextUser,
+        authStatus: nextUser ? 'authenticated' : 'anonymous',
+        canPerformUserWork: Boolean(nextUser),
+      });
+    }
+  );
+
+  it('discards a pending retry after provider cleanup without priming CSRF', async () => {
+    queueSessionFailure('network');
+    await renderProvider();
+    const lookup = deferredRequest();
+    global.fetch.mockReturnValueOnce(lookup.promise);
+    let pending;
+    act(() => { pending = latestAuth.retrySession(); });
+    const retrySession = latestAuth.retrySession;
+    act(() => root.unmount());
+    root = null;
+    await act(async () => {
+      lookup.resolve(sessionResponse(sessionUser));
+      await pending;
+      await retrySession();
+    });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
   it('recovers from an initial failure when a later focus lookup succeeds', async () => {
     queueSessionFailure('network');
     await renderProvider();
@@ -227,6 +294,10 @@ describe('AuthProvider session availability', () => {
     ['focus during sign-out', 'unavailable', 'success'],
     ['focus during sign-out', 'authenticated', 'network failure'],
     ['focus during sign-out', 'unavailable', 'network failure'],
+    ['retry before sign-out', 'authenticated', 'success'],
+    ['retry before sign-out', 'unavailable', 'success'],
+    ['retry during sign-out', 'authenticated', 'success'],
+    ['retry during sign-out', 'unavailable', 'network failure'],
   ])('ignores %s returning %s after sign-out settles with %s', async (timing, outcome, signOutOutcome) => {
     const lookup = deferredRequest();
     const logout = deferredRequest();
@@ -240,11 +311,19 @@ describe('AuthProvider session availability', () => {
       global.fetch.mockReturnValueOnce(lookup.promise);
       await focusAt(130_001);
     }
+    if (timing === 'retry before sign-out') {
+      global.fetch.mockReturnValueOnce(lookup.promise);
+      act(() => { void latestAuth.retrySession(); });
+    }
     global.fetch.mockReturnValueOnce(logout.promise);
     const signingOut = latestAuth.signOut();
     if (timing === 'focus during sign-out') {
       global.fetch.mockReturnValueOnce(lookup.promise);
       await focusAt(130_001);
+    }
+    if (timing === 'retry during sign-out') {
+      global.fetch.mockReturnValueOnce(lookup.promise);
+      act(() => { void latestAuth.retrySession(); });
     }
 
     await act(async () => {

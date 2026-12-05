@@ -36,12 +36,15 @@ function readDashboardJobs(jobsRefresh, callback) {
  * discarded by a concurrent mutation retry; query errors stop automatic reads,
  * and an auth pause leaves pending work for the next verified list owner. A
  * request after failure starts a fresh runner once the superseded runner exits.
+ * Explicit retries may replace an invalidated runner; its identity prevents old
+ * continuations from launching reads or releasing the replacement runner's lock.
  */
 async function refreshPendingAdds(jobsRefresh) {
   jobsRefresh.requestedVersion = jobsRefresh.failureVersion;
   if (jobsRefresh.running) return;
   const failureVersion = jobsRefresh.failureVersion;
-  jobsRefresh.running = true;
+  const runner = {};
+  jobsRefresh.running = runner;
   try {
     while (jobsRefresh.callback && jobsRefresh.pending.size > 0
       && jobsRefresh.failureVersion === failureVersion) {
@@ -49,15 +52,18 @@ async function refreshPendingAdds(jobsRefresh) {
       const result = await (jobsRefresh.read?.callback === callback
         ? jobsRefresh.read.promise
         : readDashboardJobs(jobsRefresh, callback));
+      if (jobsRefresh.running !== runner) return;
       if (callback !== jobsRefresh.callback || result?.stale) continue;
       if (!result?.success) return;
     }
   } finally {
-    jobsRefresh.running = false;
-    // Hand off only requests made after the latest failure; older requests stop.
-    if (failureVersion !== jobsRefresh.failureVersion
-      && jobsRefresh.requestedVersion === jobsRefresh.failureVersion) {
-      void refreshPendingAdds(jobsRefresh);
+    if (jobsRefresh.running === runner) {
+      jobsRefresh.running = false;
+      // Hand off only requests made after the latest failure; older requests stop.
+      if (failureVersion !== jobsRefresh.failureVersion
+        && jobsRefresh.requestedVersion === jobsRefresh.failureVersion) {
+        void refreshPendingAdds(jobsRefresh);
+      }
     }
   }
 }
@@ -99,9 +105,10 @@ export function useDashboardJobsMountRead(refetch) {
  * refresh for a submission, but observers share pending reads and reconciliation
  * completes only after a successful read. Sign-out/account changes discard it.
  * @param {Function} refetch - The mounted list's existing fetch callback.
- * @returns {Function} Queues reconciliation for the supplied submission.
+ * @param {Function} isJobsFetchPending - Optional synchronous check for a current, valid list read.
+ * @returns {object} Submission queue, GET-only retry, and pending-work indicator.
  */
-export function useDashboardJobsRefresh(refetch) {
+export function useDashboardJobsRefresh(refetch, isJobsFetchPending) {
   const owner = useContext(DashboardStateContext);
   const localRefresh = useRef({ callback: null, read: null, reconciled: new WeakSet(), pending: new Set(), running: false, failureVersion: 0, requestedVersion: 0 });
   const jobsRefresh = owner?.jobsRefresh ?? localRefresh.current;
@@ -114,11 +121,26 @@ export function useDashboardJobsRefresh(refetch) {
     };
   }, [jobsRefresh, refetch]);
 
-  return useCallback((submission) => {
+  /** Queue a committed submission once; successful shared reads retire it. */
+  const refreshJobsForSubmission = useCallback((submission) => {
     if (jobsRefresh.reconciled.has(submission)) return;
     jobsRefresh.pending.add(submission);
     void refreshPendingAdds(jobsRefresh);
   }, [jobsRefresh]);
+
+  /** Replace invalidated reads immediately; preserve valid reads and the query's stale-result guard. */
+  const retryJobsRefresh = useCallback(() => {
+    if (jobsRefresh.callback !== refetch || jobsRefresh.pending.size === 0) return;
+    const hasActiveRead = isJobsFetchPending
+      ? isJobsFetchPending()
+      : jobsRefresh.read?.callback === refetch;
+    if (hasActiveRead) return;
+    jobsRefresh.running = false;
+    jobsRefresh.read = null;
+    void refreshPendingAdds(jobsRefresh);
+  }, [jobsRefresh, refetch, isJobsFetchPending]);
+
+  return { refreshJobsForSubmission, retryJobsRefresh, hasPendingJobsRefresh: jobsRefresh.pending.size > 0 };
 }
 
 /**

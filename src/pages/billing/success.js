@@ -169,11 +169,23 @@ export default function BillingSuccessPage() {
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [rateLimitCooldownSeconds, setRateLimitCooldownSeconds] = useState(null);
   const rateLimitCooldownUntilRef = useRef(0);
+  const pollOwnerRef = useRef(null);
 
   const sessionId = useMemo(
     () => getSessionId(router.query.session_id),
     [router.query.session_id]
   );
+
+  /**
+   * Scope cooldowns to one account and checkout, retaining them across auth pauses.
+   * A new owner invalidates late metadata after key changes or page cleanup.
+   */
+  useEffect(() => {
+    pollOwnerRef.current = { userId: user?.id, sessionId };
+    rateLimitCooldownUntilRef.current = 0;
+    setRateLimitCooldownSeconds(null);
+    return () => { pollOwnerRef.current = null; };
+  }, [user?.id, sessionId]);
 
   useEffect(() => {
     if (!isAuthLoading && isSignedOut) {
@@ -215,6 +227,7 @@ export default function BillingSuccessPage() {
    */
   useEffect(() => {
     const shouldResetRefreshPending = refreshVersion > 0;
+    const pollOwner = pollOwnerRef.current;
 
     if (!router.isReady || isAuthLoading || !canPollBilling) {
       if (shouldResetRefreshPending) {
@@ -265,6 +278,8 @@ export default function BillingSuccessPage() {
      *   refreshPending when the current run was triggered by manual refresh
      *
      * Cancellation semantics:
+     * - retain positive cooldown metadata for the same account/checkout owner
+     *   before discarding canceled billing outcomes; never clear it from a stale run
      * - return early when isCancelled is true so stale async completions do not
      *   set React state after cleanup
      * - cancelled stale runs deliberately avoid clearing refreshPending so only
@@ -294,14 +309,20 @@ export default function BillingSuccessPage() {
         return;
       }
 
-      if (isCancelled) {
-        return;
-      }
-
       const cooldownSeconds = interpreted.outcome === BILLING_SUCCESS_OUTCOMES.RATE_LIMITED
         ? interpreted.retryAfterSeconds ?? null
         : null;
-      rateLimitCooldownUntilRef.current = cooldownSeconds ? Date.now() + cooldownSeconds * 1000 : 0;
+      if (cooldownSeconds && pollOwner === pollOwnerRef.current) {
+        rateLimitCooldownUntilRef.current = Math.max(
+          rateLimitCooldownUntilRef.current,
+          Date.now() + cooldownSeconds * 1000
+        );
+      }
+      if (isCancelled || pollOwner !== pollOwnerRef.current) {
+        return;
+      }
+
+      if (!cooldownSeconds) rateLimitCooldownUntilRef.current = 0;
       setRateLimitCooldownSeconds(cooldownSeconds);
 
       if (interpreted.outcome === BILLING_SUCCESS_OUTCOMES.CONTINUE) {
@@ -338,6 +359,7 @@ export default function BillingSuccessPage() {
 
     const cooldownDelayMs = Math.max(0, rateLimitCooldownUntilRef.current - Date.now());
     if (cooldownDelayMs > 0) {
+      setRateLimitCooldownSeconds(Math.ceil(cooldownDelayMs / 1000));
       // Reuse the guarded refresh run so recovery cannot race a manual refresh.
       const timer = window.setTimeout(() => {
         setRefreshPending(true);
@@ -360,14 +382,14 @@ export default function BillingSuccessPage() {
       return undefined;
     }
 
-    const timer = window.setTimeout(() => {
-      // Match the polling deadline even if background-tab timers run late.
+    const timer = window.setInterval(() => {
+      // Keep ticking when a late 429 extends the deadline but leaves this second unchanged.
       const remainingSeconds = Math.ceil((rateLimitCooldownUntilRef.current - Date.now()) / 1000);
       setRateLimitCooldownSeconds(remainingSeconds > 0 ? remainingSeconds : null);
     }, 1000);
 
     return () => {
-      window.clearTimeout(timer);
+      window.clearInterval(timer);
     };
   }, [rateLimitCooldownSeconds]);
 

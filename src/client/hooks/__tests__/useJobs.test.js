@@ -268,12 +268,17 @@ describe('useJobs storage summary refresh', () => {
     mockApiGet.mockImplementation(endpoint => endpoint === '/api' ? jobs.promise : storage.promise);
     await renderUseJobs();
     const oldHook = latestHook;
+    let pendingJobs;
     let pendingStorage;
-    act(() => { pendingStorage = oldHook.refreshStorageSummary(); });
+    act(() => {
+      pendingJobs = oldHook.refetch();
+      pendingStorage = oldHook.refreshStorageSummary();
+    });
     act(() => root.render(null));
     await act(async () => {
       jobs.resolve(buildJobsResponse({ jobs: [{ id: 'old-job' }], storageSummary: null }));
       storage.resolve(buildApiSuccess({ activeCount: 1 }));
+      expect(await pendingJobs).toMatchObject({ success: false, stale: true, data: null });
       expect(await pendingStorage).toMatchObject({ success: false, stale: true });
     });
     expect(oldHook.allJobs).toEqual([]);

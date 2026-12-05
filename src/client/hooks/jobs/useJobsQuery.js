@@ -10,6 +10,7 @@ export function useJobsQuery() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const jobsRequestRef = useRef(0);
+  const pendingJobsRequestRef = useRef(null);
   const storageSummaryRequestRef = useRef(0);
   const activeRef = useRef(true);
 
@@ -25,6 +26,10 @@ export function useJobsQuery() {
   }, []);
 
   const clearError = useCallback(() => setError(null), []);
+
+  /** Report a live list read synchronously so retries can replace invalidated requests and coalesce clicks. */
+  const isJobsFetchPending = useCallback(() => activeRef.current
+    && pendingJobsRequestRef.current === jobsRequestRef.current, []);
 
   /**
    * Fetches all jobs for the authenticated user in a single request.
@@ -46,6 +51,7 @@ export function useJobsQuery() {
 
     const requestId = jobsRequestRef.current + 1;
     jobsRequestRef.current = requestId;
+    pendingJobsRequestRef.current = requestId;
     let response = null;
     let apiError = null;
 
@@ -58,6 +64,7 @@ export function useJobsQuery() {
     if (requestId !== jobsRequestRef.current) {
       return { success: false, data: null, count: 0, storageSummary: null, error: null, stale: true };
     }
+    pendingJobsRequestRef.current = null;
 
     if (apiError || response?.error) {
       const normalizedError = normalizeError(apiError || response?.error, ERROR_MESSAGES.FETCH_FAILED);
@@ -185,6 +192,7 @@ export function useJobsQuery() {
     error,
     clearError,
     fetchJobs,
+    isJobsFetchPending,
     refreshStorageSummary,
     invalidateJobsFetches,
     applyStorageSummary,

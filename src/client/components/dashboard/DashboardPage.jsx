@@ -117,6 +117,7 @@ export default function DashboardPage() {
     deleteJob,
     refreshStorageSummary,
     refetch,
+    isJobsFetchPending,
     currentPage,
     totalCount,
     totalJobs,
@@ -124,7 +125,7 @@ export default function DashboardPage() {
     pageSize,
     goToPage,
   } = useJobs(user?.id, statusFilter, searchQuery, salaryFilterMin, salaryFilterMax, selectedDates);
-  const refreshJobsForSubmission = useDashboardJobsRefresh(refetch);
+  const { refreshJobsForSubmission, retryJobsRefresh, hasPendingJobsRefresh } = useDashboardJobsRefresh(refetch, isJobsFetchPending);
 
   const archivedCount = getStorageCount(storageSummary?.lockedCount);
   const dashboardBillingEntryLoading = loading && !storageSummary;
@@ -485,6 +486,17 @@ export default function DashboardPage() {
               Dismiss
             </button>
           </div>
+        )}
+
+        {hasPendingJobsRefresh && (
+          <button
+            type="button"
+            onClick={retryJobsRefresh}
+            disabled={loading}
+            className="dashboard-focus-ring mt-4 inline-flex min-h-9 items-center justify-center rounded-dashboard-control border border-red-400/50 bg-red-500/10 px-3 py-2 text-sm font-medium text-red-100 transition-colors hover:bg-red-500/20"
+          >
+            Retry loading applications
+          </button>
         )}
 
         <div className="mt-4">

@@ -318,6 +318,171 @@ describe('BillingSuccessPage', () => {
     expect(mockApiPost).toHaveBeenCalledTimes(2);
   });
 
+  /** A canceled request still owns Retry-After for the retained account and checkout. */
+  it('retains a cooldown received during an auth pause without accepting the stale outcome', async () => {
+    const authenticated = { user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    let resolvePoll;
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockResolvedValueOnce({ data: { data: { state: 'error' } } })
+      .mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }))
+      .mockResolvedValueOnce({ data: { data: { state: 'active' } } });
+    const el = await renderBillingSuccessPage();
+    await act(async () => el.querySelector('button').click());
+    mockUseAuth.mockReturnValue({ ...authenticated, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await act(async () => resolvePoll({
+      data: { error: 'RATE_LIMIT_EXCEEDED' },
+      meta: { status: 429, retryAfterSeconds: 5 },
+    }));
+    expect(el.textContent).toContain('Session temporarily unavailable');
+    await advanceTimersAndFlush(1000);
+    // A fresh user object for the same account must preserve the deadline.
+    mockUseAuth.mockReturnValue({ ...authenticated, user: { ...authenticated.user } });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(el.textContent).toContain('Please wait for payment status to update');
+    expect(el.textContent).not.toContain('Polling paused');
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 4s');
+    expect(el.querySelector('button').disabled).toBe(true);
+    await act(async () => el.querySelector('button').click());
+    await advanceTimersAndFlush(3999);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    await advanceTimersAndFlush(1);
+    expect(mockApiPost).toHaveBeenCalledTimes(3);
+    expect(el.textContent).toContain('Premium access is active');
+  });
+
+  /** Changing either owner key must reject old metadata, even after returning to it. */
+  it.each([
+    ['account', false], ['checkout session', false], ['sign-out', false],
+    ['account', true], ['checkout session', true],
+  ])(
+    'discards a canceled cooldown after a %s change, returning to the original owner: %s', async (change, returnToOriginal) => {
+      const authenticated = { user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+      let resolvePoll;
+      mockUseAuth.mockReturnValue(authenticated);
+      mockApiPost
+        .mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }))
+        .mockResolvedValue({ data: { data: { state: 'active' } } });
+      const el = await renderBillingSuccessPage();
+      mockUseAuth.mockReturnValue({
+        ...authenticated,
+        user: change === 'account' ? { id: 'user-456' } : change === 'sign-out' ? null : authenticated.user,
+        authStatus: change === 'sign-out' ? 'anonymous' : 'unavailable',
+        canPerformUserWork: false,
+      });
+      if (change === 'checkout session') mockRouter.query = { session_id: 'cs_test_other' };
+      await act(async () => root.render(React.createElement(BillingSuccessPage)));
+      const recovered = change === 'account' && !returnToOriginal
+        ? { ...authenticated, user: { id: 'user-456' } }
+        : authenticated;
+      mockUseAuth.mockReturnValue(recovered);
+      if (returnToOriginal) mockRouter.query = { session_id: 'cs_test_123' };
+      await act(async () => root.render(React.createElement(BillingSuccessPage)));
+      expect(mockApiPost).toHaveBeenCalledTimes(2);
+      await act(async () => resolvePoll({
+        data: { error: 'RATE_LIMIT_EXCEEDED' },
+        meta: { status: 429, retryAfterSeconds: 60 },
+      }));
+      expect(el.textContent).toContain('Premium access is active');
+      mockUseAuth.mockReturnValue({ ...recovered, authStatus: 'unavailable', canPerformUserWork: false });
+      await act(async () => root.render(React.createElement(BillingSuccessPage)));
+      mockUseAuth.mockReturnValue(recovered);
+      await act(async () => root.render(React.createElement(BillingSuccessPage)));
+      expect(mockApiPost).toHaveBeenCalledTimes(3);
+      expect(el.textContent).toContain('Premium access is active');
+    }
+  );
+
+  /** Accepted cooldowns also belong only to the account and checkout that received them. */
+  it.each(['account', 'checkout session'])('clears an existing cooldown on a %s change', async (change) => {
+    const authenticated = { user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockResolvedValueOnce({ data: { error: 'RATE_LIMIT_EXCEEDED' }, meta: { status: 429, retryAfterSeconds: 60 } })
+      .mockResolvedValueOnce({ data: { data: { state: 'active' } } });
+    const el = await renderBillingSuccessPage();
+    if (change === 'account') mockUseAuth.mockReturnValue({ ...authenticated, user: { id: 'user-456' } });
+    else mockRouter.query = { session_id: 'cs_test_other' };
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(mockApiPost).toHaveBeenLastCalledWith('/api/billing/checkout-status', {
+      sessionId: change === 'checkout session' ? 'cs_test_other' : 'cs_test_123',
+    });
+    expect(el.textContent).toContain('Premium access is active');
+  });
+
+  /** A stale successful poll cannot erase a newer run's cooldown or confirm access. */
+  it('discards stale billing outcomes without clearing the current cooldown', async () => {
+    const authenticated = { user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    const unavailable = { ...authenticated, authStatus: 'unavailable', canPerformUserWork: false };
+    let resolvePoll;
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }))
+      .mockResolvedValueOnce({ data: { error: 'RATE_LIMIT_EXCEEDED' }, meta: { status: 429, retryAfterSeconds: 5 } })
+      .mockResolvedValueOnce({ data: { data: { state: 'active' } } });
+    const el = await renderBillingSuccessPage();
+    mockUseAuth.mockReturnValue(unavailable);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await act(async () => resolvePoll({ data: { data: { state: 'active' } } }));
+    expect(el.textContent).toContain('Polling paused');
+    expect(el.textContent).not.toContain('Premium access is active');
+    mockUseAuth.mockReturnValue(unavailable);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await advanceTimersAndFlush(4999);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    await advanceTimersAndFlush(1);
+    expect(mockApiPost).toHaveBeenCalledTimes(3);
+  });
+
+  /** A late same-owner 429 can extend the deadline without changing the next displayed second. */
+  it('continues an active countdown after a canceled poll extends its deadline', async () => {
+    const authenticated = { user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    let resolvePoll;
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockImplementationOnce(() => new Promise(resolve => { resolvePoll = resolve; }))
+      .mockResolvedValueOnce({ data: { error: 'RATE_LIMIT_EXCEEDED' }, meta: { status: 429, retryAfterSeconds: 5 } })
+      .mockResolvedValueOnce({ data: { data: { state: 'active' } } });
+    const el = await renderBillingSuccessPage();
+    mockUseAuth.mockReturnValue({ ...authenticated, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 5s');
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 4s');
+
+    await act(async () => resolvePoll({
+      data: { error: 'RATE_LIMIT_EXCEEDED' }, meta: { status: 429, retryAfterSeconds: 5 },
+    }));
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 4s');
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 3s');
+    await advanceTimersAndFlush(1000);
+    await advanceTimersAndFlush(1000);
+    expect(el.querySelector('button').textContent).toBe('Refresh status in 1s');
+    await advanceTimersAndFlush(999);
+    expect(el.querySelector('button').disabled).toBe(true);
+    await act(async () => el.querySelector('button').click());
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    await advanceTimersAndFlush(1);
+    expect(el.querySelector('button').textContent).toBe('Refresh status');
+    expect(el.querySelector('button').disabled).toBe(false);
+    expect(jest.getTimerCount()).toBe(0);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    await act(async () => el.querySelector('button').click());
+    expect(mockApiPost).toHaveBeenCalledTimes(3);
+    expect(el.textContent).toContain('Premium access is active');
+  });
+
   /** Expiry while auth is unavailable permits one request only after successful recovery. */
   it('resumes immediately when auth recovers after the cooldown expires', async () => {
     const user = { id: 'user-123' };
@@ -356,6 +521,7 @@ describe('BillingSuccessPage', () => {
     mockUseAuth.mockReturnValue(authenticated);
     await act(async () => root.render(React.createElement(BillingSuccessPage)));
     cleanup();
+    expect(jest.getTimerCount()).toBe(0);
     await advanceTimersAndFlush(6000);
 
     expect(mockApiPost).toHaveBeenCalledTimes(1);

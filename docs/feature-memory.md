@@ -14,6 +14,12 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-05` - `Immediate retry of invalidated reconciliation reads`: Let the active dashboard replace an invalidated pending GET without waiting for its response. Coalesce duplicate retry clicks against the current query request and isolate replacement recovery from old continuations. All 105 tests across three focused suites, repository-wide ESLint, and whitespace checks pass.
+
+- `2026-12-05` - `Persistent recovery controls`: Keep committed-Add reconciliation retry visible after dismissing its error, and keep billing cooldown ticks running when a late same-owner 429 extends the deadline without changing the displayed second. All 119 tests across four focused suites, repository-wide ESLint, and whitespace checks pass.
+
+- `2026-12-05` - `Session and billing recovery review follow-ups`: Add an in-place session retry that preserves same-account drafts while private hooks remain paused, plus a shared GET-only retry for failed committed-Add reconciliation. Retain late billing cooldowns only for their account and checkout owner, discard stale outcomes, and clarify both Add reconciliation paths. Strengthen retry, ownership, and post-unmount read coverage; all 195 tests across ten focused suites pass.
+
 - `2026-12-02` - `Resume Add recovery for post-failure submissions`: Remember the failure version of each recovery request so submissions queued after a replacement read fails start a fresh runner when the superseded runner exits. Preserve the failure guard and coalesce duplicate callbacks. Both new regression cases fail before the fix; all 101 tests across three focused suites, targeted ESLint, and whitespace checks pass.
 
 - `2026-12-02` - `Stop superseded recovery after mount failures`: Record active list-read failures so an older pending-Add recovery runner cannot restart automatic reads after a replacement mount fails. Cover both read-completion orders and preserve explicit retry. The new regression fails before the fix; all 99 tests across three focused suites, targeted ESLint, and whitespace checks pass.
@@ -26,7 +32,7 @@ Use this file as a quick-running log of implemented changes.
 
 - `2026-12-01` - `Canceled Add list reconciliation`: Track dashboard mount state separately from submission ownership so a stale committed Add refreshes the mounted list after cancellation. Preserve replacement drafts and suppress reads after unmount. The regression reproduces before correction; all 82 page/job-hook tests, targeted ESLint, and whitespace checks pass.
 
-- `2026-12-01` - `Retained Add submission recovery`: Keep one pending Add promise with its account-owned draft across auth pauses, block repeat submission, and reconcile the committed row only from the live form owner after recovery. Release failed submissions for retry and detach completed callbacks from canceled/replaced drafts or changed accounts. All 117 tests across five focused suites, targeted ESLint, and whitespace checks pass.
+- `2026-12-01` - `Retained Add submission recovery`: Keep one pending Add promise with its account-owned draft across auth pauses and block repeat submission. The live form owner reconciles the committed row after recovery; the account owner refreshes the list for stale committed results, including after the original page unmounts. Release failed submissions for retry and detach completed callbacks from canceled/replaced drafts or changed accounts. All 117 tests across five focused suites, targeted ESLint, and whitespace checks pass.
 
 - `2026-12-01` - `Homepage rendering and workspace recovery`: Render public homepage content, sign-in links, and metadata in the initial server/client response; verified visitors then enter the dashboard. Retain Add/Edit drafts and filters in an account-owned memory store while unavailable auth unmounts private work, and erase the store on sign-out/account changes. Keep role details visible at every width. All 176 focused tests, repository lint, production build, protected-page artifact checks, HTTP smoke checks, and six responsive widths pass. Local validation reused Next.js 16.2.12 rather than the pinned 16.3.3; four full-suite dependency-loading failures also reproduce on the unchanged baseline.
 

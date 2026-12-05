@@ -14,7 +14,6 @@ export async function getServerSideProps({ res }) {
 
 import { useAuth } from '../client/contexts/AuthContext';
 import { DashboardStateProvider } from '../client/contexts/DashboardStateContext';
-import { useRouter } from 'next/router';
 import DashboardPage from '../client/components/dashboard/DashboardPage';
 import HomePage from '../client/components/public/HomePage';
 import PublicPageShell from '../client/components/public/PublicPageShell';
@@ -28,8 +27,7 @@ import PublicPageShell from '../client/components/public/PublicPageShell';
  * @returns {React.ReactElement} Homepage, session status, or authenticated dashboard.
  */
 export default function Home() {
-  const { user, loading, authStatus, canPerformUserWork } = useAuth();
-  const router = useRouter();
+  const { user, loading, authStatus, canPerformUserWork, retrySession, checkingSession } = useAuth();
 
   if (loading || authStatus === 'loading') {
     return <HomePage />;
@@ -51,9 +49,11 @@ export default function Home() {
       <div role="alert">
         <h1 className="text-2xl font-semibold text-dashboard-text">Your workspace is paused</h1>
         <p className="mt-3 text-base leading-7 text-dashboard-muted">
-          We couldn’t confirm access to your workspace. Reload to check your session again.
+          We couldn’t confirm access to your workspace. Try checking your session again. Your draft will stay here.
         </p>
-        <button type="button" onClick={router.reload} className="home-primary-action mt-6">Reload page</button>
+        <button type="button" onClick={retrySession} disabled={checkingSession} className="home-primary-action mt-6">
+          {checkingSession ? 'Checking session...' : 'Retry session'}
+        </button>
       </div>
     </PublicPageShell>
   );
