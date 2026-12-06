@@ -14,6 +14,10 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-06` - `Deterministic dashboard session recovery coverage`: Control the focus lookup's rejection so the integration test distinguishes pending authenticated revalidation from unavailable-session retries. Preserve assertions for inactive private hooks, retained drafts, duplicate-retry prevention, and successful recovery. All 152 tests across four related suites, repository-wide ESLint, and whitespace checks pass.
+
+- `2026-12-06` - `Bounded session checks and billing cooldown preservation`: Bound shared session lookups, including response-body reads, to ten seconds while retaining identity and allowing later focus/manual recovery. Preserve live billing cooldowns across pending/error settlement and defer queued polls without consuming backoff steps. All 81 tests across three focused suites, targeted ESLint, and whitespace checks pass.
+
 - `2026-12-05` - `Immediate retry of invalidated reconciliation reads`: Let the active dashboard replace an invalidated pending GET without waiting for its response. Coalesce duplicate retry clicks against the current query request and isolate replacement recovery from old continuations. All 105 tests across three focused suites, repository-wide ESLint, and whitespace checks pass.
 
 - `2026-12-05` - `Persistent recovery controls`: Keep committed-Add reconciliation retry visible after dismissing its error, and keep billing cooldown ticks running when a late same-owner 429 extends the deadline without changing the displayed second. All 119 tests across four focused suites, repository-wide ESLint, and whitespace checks pass.

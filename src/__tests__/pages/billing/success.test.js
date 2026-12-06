@@ -441,6 +441,87 @@ describe('BillingSuccessPage', () => {
     expect(mockApiPost).toHaveBeenCalledTimes(3);
   });
 
+  /** A current result cannot erase a cooldown delivered by the canceled same-owner request. */
+  it.each(['pending', 'rejection'])(
+    'preserves a late cooldown when the current poll settles with %s', async (settlement) => {
+      const authenticated = { user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+      const unavailable = { ...authenticated, authStatus: 'unavailable', canPerformUserWork: false };
+      let resolveOld;
+      let resolveCurrent;
+      let rejectCurrent;
+      mockUseAuth.mockReturnValue(authenticated);
+      mockApiPost
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }))
+        .mockImplementationOnce(() => new Promise((resolve, reject) => {
+          resolveCurrent = resolve;
+          rejectCurrent = reject;
+        }))
+        .mockResolvedValue({ data: { data: { state: 'active' } } });
+      const el = await renderBillingSuccessPage();
+      mockUseAuth.mockReturnValue(unavailable);
+      await act(async () => root.render(React.createElement(BillingSuccessPage)));
+      mockUseAuth.mockReturnValue(authenticated);
+      await act(async () => root.render(React.createElement(BillingSuccessPage)));
+      await act(async () => resolveOld({
+        data: { error: 'RATE_LIMIT_EXCEEDED' }, meta: { status: 429, retryAfterSeconds: 5 },
+      }));
+      await act(async () => {
+        if (settlement === 'pending') resolveCurrent({ data: { data: { state: 'pending' } } });
+        else rejectCurrent(new Error('Checkout unavailable'));
+      });
+      expect(el.textContent).toContain(settlement === 'pending'
+        ? 'Finalizing billing' : 'Checkout could not be confirmed');
+      expect(el.textContent).not.toContain('Polling paused');
+      // Another pause/resume observes the stored deadline after either settlement path.
+      mockUseAuth.mockReturnValue(unavailable);
+      await act(async () => root.render(React.createElement(BillingSuccessPage)));
+      mockUseAuth.mockReturnValue(authenticated);
+      await act(async () => root.render(React.createElement(BillingSuccessPage)));
+      await advanceTimersAndFlush(4999);
+      expect(mockApiPost).toHaveBeenCalledTimes(2);
+      await advanceTimersAndFlush(1);
+      expect(mockApiPost).toHaveBeenCalledTimes(3);
+      expect(el.textContent).toContain('Premium access is active');
+    }
+  );
+
+  /** A queued backoff tick must reread late Retry-After metadata without consuming its index. */
+  it('defers a queued poll to a late cooldown deadline and keeps the remaining backoff budget', async () => {
+    const authenticated = { user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true };
+    let resolveOld;
+    mockUseAuth.mockReturnValue(authenticated);
+    mockApiPost
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }))
+      .mockResolvedValue({ data: { data: { state: 'pending' } } });
+    const el = await renderBillingSuccessPage();
+    mockUseAuth.mockReturnValue({ ...authenticated, authStatus: 'unavailable', canPerformUserWork: false });
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    mockUseAuth.mockReturnValue(authenticated);
+    await act(async () => root.render(React.createElement(BillingSuccessPage)));
+    await advanceTimersAndFlush(1000);
+    await act(async () => resolveOld({
+      data: { error: 'RATE_LIMIT_EXCEEDED' }, meta: { status: 429, retryAfterSeconds: 5 },
+    }));
+    await advanceTimersAndFlush(2000);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    expect(el.textContent).toContain('Finalizing billing');
+    await advanceTimersAndFlush(2999);
+    expect(mockApiPost).toHaveBeenCalledTimes(2);
+    await advanceTimersAndFlush(1);
+    expect(mockApiPost).toHaveBeenCalledTimes(3);
+    await advanceTimersAndFlush(6999);
+    expect(mockApiPost).toHaveBeenCalledTimes(3);
+    await advanceTimersAndFlush(1);
+    expect(mockApiPost).toHaveBeenCalledTimes(4);
+    await advanceTimersAndFlush(20000);
+    expect(mockApiPost).toHaveBeenCalledTimes(5);
+    await advanceTimersAndFlush(30000);
+    expect(mockApiPost).toHaveBeenCalledTimes(6);
+    expect(el.textContent).toContain('Still processing');
+    await advanceTimersAndFlush(60000);
+    expect(mockApiPost).toHaveBeenCalledTimes(6);
+  });
+
   /** A late same-owner 429 can extend the deadline without changing the next displayed second. */
   it('continues an active countdown after a canceled poll extends its deadline', async () => {
     const authenticated = { user: { id: 'user-123' }, loading: false, authStatus: 'authenticated', canPerformUserWork: true };

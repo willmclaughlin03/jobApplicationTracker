@@ -763,12 +763,18 @@ describe('Dashboard billing entry integration', () => {
     });
     click(findButtonByText(element, 'Add Application'));
     changeInput(element.querySelector('#company'), 'Retained company');
-    mockUseJobs.mockClear();
-    mockUseJobFormModal.mockClear();
-    global.fetch.mockRejectedValueOnce(new Error('Network unavailable'));
+    let rejectFocusCheck;
+    global.fetch.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectFocusCheck = reject; }));
     now.mockReturnValue(130_001);
 
     await act(async () => document.dispatchEvent(new Event('visibilitychange')));
+
+    // A pending focus check keeps the confirmed workspace; measure private work after failure.
+    expect(element.querySelector('#applications-heading')).toBeTruthy();
+    expect(element.querySelector('#company').value).toBe('Retained company');
+    mockUseJobs.mockClear();
+    mockUseJobFormModal.mockClear();
+    await act(async () => rejectFocusCheck(new Error('Network unavailable')));
 
     expect(element.querySelector('[role=alert]').textContent).toContain('Your workspace is paused');
     expect(element.querySelector('#home-heading')).toBeNull();

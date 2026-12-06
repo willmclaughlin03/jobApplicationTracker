@@ -24,6 +24,8 @@ const AuthContext = createContext(undefined);
 
 /** Minimum ms between /api/auth/session re-fetches on tab focus */
 const SESSION_REFETCH_THROTTLE_MS = 30_000;
+/** Bound the entire shared lookup, including reading the response body. */
+const SESSION_CHECK_TIMEOUT_MS = 10_000;
 
 // Only a successful session envelope can confirm a user or an anonymous session.
 const sessionResponseSchema = z.object({
@@ -36,11 +38,12 @@ const sessionResponseSchema = z.object({
 /**
  * Fetches the current user from the server session endpoint.
  * HTTP, network, and malformed-response failures cannot confirm an anonymous session.
+ * @param {AbortSignal} signal - Cancels the request and response body at the shared deadline.
  * @returns {Promise<{user: object|null, authStatus: string}>} Resolved identity or unavailable state.
  */
-async function fetchSessionUser() {
+async function fetchSessionUser(signal) {
   try {
-    const res = await fetch('/api/auth/session', { credentials: 'same-origin' });
+    const res = await fetch('/api/auth/session', { credentials: 'same-origin', signal });
     if (!res.ok) throw new Error('Session lookup unavailable');
     const { data: { user } } = sessionResponseSchema.parse(await res.json());
     return { user, authStatus: user ? 'authenticated' : 'anonymous' };
@@ -63,11 +66,13 @@ export function AuthProvider({ children }) {
   const lastSessionCheckRef = useRef(0);
   const sessionGenerationRef = useRef(0);
   const sessionCheckRef = useRef(null);
+  const cancelSessionCheckRef = useRef(null);
   const activeRef = useRef(true);
 
   /**
    * Share one session check across mount, focus, and explicit retries.
    * Keep identity/status while pending so Home retains the account's draft owner.
+   * The deadline releases retries as unavailable even if fetch/body ignores abort.
    * Sign-out and provider cleanup invalidate results before they can restore access.
    * @returns {Promise<void>|undefined} Pending check, or nothing after cleanup.
    */
@@ -77,7 +82,21 @@ export function AuthProvider({ children }) {
     const generation = sessionGenerationRef.current;
     lastSessionCheckRef.current = Date.now();
     setCheckingSession(true);
-    const check = fetchSessionUser().then(({ user: sessionUser, authStatus: sessionStatus }) => {
+    const controller = new AbortController();
+    let timeoutId;
+    let cancelCheck;
+    const cancelled = new Promise((resolve) => {
+      /** Abort request/body work and settle the shared check on timeout or cleanup. */
+      cancelCheck = () => {
+        window.clearTimeout(timeoutId);
+        controller.abort();
+        resolve({ user: null, authStatus: 'unavailable' });
+      };
+    });
+    timeoutId = window.setTimeout(cancelCheck, SESSION_CHECK_TIMEOUT_MS);
+    cancelSessionCheckRef.current = cancelCheck;
+    // Only the race winner can commit; late fetch/body completions have no state effects.
+    const check = Promise.race([fetchSessionUser(controller.signal), cancelled]).then(({ user: sessionUser, authStatus: sessionStatus }) => {
       if (generation !== sessionGenerationRef.current) return;
       if (sessionStatus !== 'unavailable') setUser(sessionUser);
       setAuthStatus(sessionStatus);
@@ -87,8 +106,10 @@ export function AuthProvider({ children }) {
         fetch('/api/auth/csrf', { credentials: 'same-origin' }).catch(() => {});
       }
     }).finally(() => {
+      window.clearTimeout(timeoutId);
       if (sessionCheckRef.current !== check) return;
       sessionCheckRef.current = null;
+      cancelSessionCheckRef.current = null;
       setCheckingSession(false);
     });
     sessionCheckRef.current = check;
@@ -125,6 +146,8 @@ export function AuthProvider({ children }) {
       activeRef.current = false;
       sessionGenerationRef.current += 1;
       sessionCheckRef.current = null;
+      cancelSessionCheckRef.current?.();
+      cancelSessionCheckRef.current = null;
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [retrySession]);
@@ -188,6 +211,8 @@ export function AuthProvider({ children }) {
     // Invalidate every lookup started before sign-out settled, including during its request.
     sessionGenerationRef.current += 1;
     sessionCheckRef.current = null;
+    cancelSessionCheckRef.current?.();
+    cancelSessionCheckRef.current = null;
     setCheckingSession(false);
     // Clear client state and finish loading even when the initial lookup is still pending.
     setUser(null);

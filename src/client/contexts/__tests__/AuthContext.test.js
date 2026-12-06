@@ -99,6 +99,7 @@ function queueSessionFailure(kind) {
 
 describe('AuthProvider session availability', () => {
   beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ['Date'] });
     latestAuth = null;
     global.fetch = jest.fn().mockResolvedValue({ ok: true });
     now = jest.spyOn(Date, 'now').mockReturnValue(100_000);
@@ -111,6 +112,7 @@ describe('AuthProvider session availability', () => {
     root = null;
     container = null;
     jest.restoreAllMocks();
+    jest.useRealTimers();
     global.fetch = originalFetch;
   });
 
@@ -137,7 +139,9 @@ describe('AuthProvider session availability', () => {
     expect(latestAuth).toMatchObject({
       user: sessionUser, loading: false, authStatus: 'authenticated', canPerformUserWork: true,
     });
-    expect(global.fetch).toHaveBeenNthCalledWith(1, '/api/auth/session', { credentials: 'same-origin' });
+    expect(global.fetch).toHaveBeenNthCalledWith(1, '/api/auth/session', {
+      credentials: 'same-origin', signal: expect.any(AbortSignal),
+    });
     expect(global.fetch).toHaveBeenNthCalledWith(2, '/api/auth/csrf', { credentials: 'same-origin' });
   });
 
@@ -224,6 +228,106 @@ describe('AuthProvider session availability', () => {
     expect(latestAuth).toMatchObject({
       user: sessionUser, authStatus: 'authenticated', canPerformUserWork: true, checkingSession: false,
     });
+  });
+
+  /** A stalled initial request must release loading and allow another shared lookup. */
+  it('bounds the initial session lookup without confirming anonymity', async () => {
+    const lookup = deferredRequest();
+    global.fetch.mockReturnValueOnce(lookup.promise);
+    await renderProvider();
+    const signal = global.fetch.mock.calls[0][1].signal;
+    let pending;
+    act(() => { pending = latestAuth.retrySession(); });
+
+    await act(async () => jest.advanceTimersByTime(10_000));
+    expect(latestAuth).toMatchObject({
+      user: null, loading: false, authStatus: 'unavailable', checkingSession: false,
+      canPerformUserWork: false,
+    });
+    await pending;
+    expect(signal.aborted).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+    global.fetch.mockResolvedValueOnce(sessionResponse(null));
+    await act(async () => latestAuth.retrySession());
+    await act(async () => lookup.resolve(sessionResponse(sessionUser)));
+    expect(latestAuth).toMatchObject({ user: null, authStatus: 'anonymous' });
+    expect(global.fetch).toHaveBeenCalledTimes(2);
+  });
+
+  /** Fetch and body stalls share one deadline; late results must not alter a newer check. */
+  it.each([
+    ['fetch', 'retry'], ['response body', 'retry'],
+    ['fetch', 'focus'], ['response body', 'focus'],
+  ])('releases a stalled %s and recovers through %s without accepting its late result', async (phase, recovery) => {
+    global.fetch.mockResolvedValueOnce(sessionResponse(sessionUser));
+    await renderProvider();
+    queueSessionFailure('network');
+    await focusAt(130_001);
+    const previousUser = latestAuth.user;
+    const stalled = deferredRequest();
+    const bodyResponse = { ok: true, json: jest.fn().mockReturnValue(stalled.promise) };
+    if (phase === 'fetch') global.fetch.mockReturnValueOnce(stalled.promise);
+    else global.fetch.mockResolvedValueOnce(bodyResponse);
+    let pending;
+    await act(async () => { pending = latestAuth.retrySession(); });
+    const signal = global.fetch.mock.calls[3][1].signal;
+    await act(async () => jest.advanceTimersByTime(9_999));
+    expect(latestAuth.retrySession()).toBe(pending);
+    await focusAt(160_002);
+    expect(global.fetch).toHaveBeenCalledTimes(4);
+    expect(latestAuth.checkingSession).toBe(true);
+    if (phase === 'response body') expect(bodyResponse.json).toHaveBeenCalledTimes(1);
+
+    await act(async () => jest.advanceTimersByTime(1));
+    expect(latestAuth).toMatchObject({
+      authStatus: 'unavailable', checkingSession: false, loading: false, canPerformUserWork: false,
+    });
+    expect(latestAuth.user).toBe(previousUser);
+    await pending;
+    expect(signal.aborted).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+
+    const newer = deferredRequest();
+    global.fetch.mockReturnValueOnce(newer.promise);
+    if (recovery === 'focus') {
+      await focusAt(190_003);
+    } else {
+      await act(async () => { void latestAuth.retrySession(); });
+    }
+    expect(global.fetch).toHaveBeenCalledTimes(5);
+    const nextUser = { ...sessionUser, id: 'new-session-owner' };
+    // Ignore abort in the mock to prove stale body/fetch completions are harmless.
+    await act(async () => stalled.resolve(phase === 'fetch'
+      ? sessionResponse(null)
+      : { data: { user: null }, error: null }));
+    expect(latestAuth.user).toBe(previousUser);
+    expect(latestAuth.checkingSession).toBe(true);
+    await act(async () => newer.resolve(sessionResponse(nextUser)));
+    expect(latestAuth).toMatchObject({
+      user: nextUser, authStatus: 'authenticated', checkingSession: false, canPerformUserWork: true,
+    });
+    expect(jest.getTimerCount()).toBe(0);
+    expect(global.fetch).toHaveBeenCalledTimes(6);
+  });
+
+  /** Lifecycle cancellation must release the request and timer even if fetch ignores abort. */
+  it.each(['sign-out', 'unmount'])('cancels a hung shared check on %s', async (action) => {
+    const lookup = deferredRequest();
+    global.fetch.mockReturnValueOnce(lookup.promise);
+    await renderProvider();
+    const signal = global.fetch.mock.calls[0][1].signal;
+    const pending = latestAuth.retrySession();
+    if (action === 'sign-out') {
+      await act(async () => latestAuth.signOut());
+    } else {
+      await act(async () => root.unmount());
+      root = null;
+    }
+    expect(signal?.aborted).toBe(true);
+    expect(jest.getTimerCount()).toBe(0);
+    await pending;
+    await act(async () => lookup.resolve(sessionResponse(sessionUser)));
+    expect(global.fetch).toHaveBeenCalledTimes(action === 'sign-out' ? 2 : 1);
   });
 
   it.each([null, { ...sessionUser, id: 'next-user' }])(
