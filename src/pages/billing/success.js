@@ -251,6 +251,16 @@ export default function BillingSuccessPage() {
     const timers = [];
 
     /**
+     * Reflect the owner's live deadline in the countdown after a current result.
+     * Retire only expired cooldowns so late same-owner 429 metadata survives settlement.
+     */
+    function syncRateLimitCooldown() {
+      const remainingMs = rateLimitCooldownUntilRef.current - Date.now();
+      if (remainingMs <= 0) rateLimitCooldownUntilRef.current = 0;
+      setRateLimitCooldownSeconds(remainingMs > 0 ? Math.ceil(remainingMs / 1000) : null);
+    }
+
+    /**
      * Execute one checkout-status poll tick and either settle the rendered
      * outcome or schedule the next backoff step.
      *
@@ -264,8 +274,8 @@ export default function BillingSuccessPage() {
      * - the interpreted object is the page-facing state-machine payload and
      *   always carries a terminal/continue outcome plus optional checkoutState
      *   and retryAfterSeconds
-     * - rejected poll promises clear pending timers, clear any rate-limit
-     *   cooldown, and force the page into the terminal error state so the UI
+     * - rejected poll promises clear pending timers, preserve live rate-limit
+     *   cooldowns, and force the page into the terminal error state so the UI
      *   stops rendering the continuing poll path
      * - RATE_LIMITED stores retryAfterSeconds in rateLimitCooldownSeconds so the
      *   manual refresh button can show/disable against the server cooldown
@@ -286,6 +296,14 @@ export default function BillingSuccessPage() {
      *   the active manual-refresh attempt can release that latch
      */
     async function runPoll(pollIndex) {
+      if (isCancelled || pollOwner !== pollOwnerRef.current) return;
+      const remainingCooldownMs = rateLimitCooldownUntilRef.current - Date.now();
+      if (remainingCooldownMs > 0) {
+        syncRateLimitCooldown();
+        // Late metadata can extend a queued tick; waiting does not spend a backoff step.
+        timers.push(window.setTimeout(() => { void runPoll(pollIndex); }, remainingCooldownMs));
+        return;
+      }
       let interpreted;
 
       try {
@@ -298,8 +316,7 @@ export default function BillingSuccessPage() {
 
         timers.forEach((timer) => window.clearTimeout(timer));
         timers.length = 0;
-        rateLimitCooldownUntilRef.current = 0;
-        setRateLimitCooldownSeconds(null);
+        syncRateLimitCooldown();
         setOutcome(BILLING_SUCCESS_OUTCOMES.TERMINAL_ERROR);
         setCheckoutState('error');
         if (shouldResetRefreshPending) {
@@ -322,8 +339,7 @@ export default function BillingSuccessPage() {
         return;
       }
 
-      if (!cooldownSeconds) rateLimitCooldownUntilRef.current = 0;
-      setRateLimitCooldownSeconds(cooldownSeconds);
+      syncRateLimitCooldown();
 
       if (interpreted.outcome === BILLING_SUCCESS_OUTCOMES.CONTINUE) {
         setOutcome(BILLING_SUCCESS_OUTCOMES.CONTINUE);
