@@ -550,7 +550,6 @@ export const LOGOUT_REQUEST_BODY_FIXTURES = Object.freeze({
 
 export const ROUTE_CLASSIFICATION_FIXTURES = Object.freeze({
   protected: Object.freeze([
-    '/',
     '/billing',
     '/billing/cancel',
     '/billing/success',
@@ -561,6 +560,7 @@ export const ROUTE_CLASSIFICATION_FIXTURES = Object.freeze({
     '/admin/users/example',
   ]),
   public: Object.freeze([
+    '/',
     '/login',
     '/auth/callback',
     '/403',
@@ -608,7 +608,6 @@ export const ROUTE_CLASSIFICATION_FIXTURES = Object.freeze({
 
 export const ROUTABLE_PAGE_POLICY_FIXTURES = Object.freeze({
   protected: Object.freeze([
-    '/',
     '/admin',
     '/admin/users',
     '/admin/users/[id]',
@@ -617,6 +616,7 @@ export const ROUTABLE_PAGE_POLICY_FIXTURES = Object.freeze({
     '/billing/success',
   ]),
   public: Object.freeze([
+    '/',
     '/403',
     '/404',
     '/429',
@@ -637,9 +637,9 @@ export const AUTH_CONSUMER_STATE_MATRIX = Object.freeze([
     states: Object.freeze({
       loading: 'loading_shell',
       authenticated: 'authorized_private_work',
-      anonymous: 'login_redirect',
+      anonymous: 'public_homepage',
       unavailable: 'unavailable_shell',
-      signed_out_local: 'signed_out_local_shell',
+      signed_out_local: 'public_homepage',
       logout_unconfirmed: 'locked_logout_shell',
       terminal_unauthenticated: 'terminal_account_shell',
     }),

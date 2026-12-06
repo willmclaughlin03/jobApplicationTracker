@@ -2,6 +2,7 @@ import { useEffect, useCallback, useMemo, useRef } from 'react';
 import { usePagination } from './usePagination.js';
 import { useJobsQuery, useAddJob, useUpdateJob, useDeleteJob } from './jobs/index.js';
 import { filterJobs } from '../lib/filterJobs.js';
+import { useDashboardJobsMountRead } from '../contexts/DashboardStateContext.js';
 
 const PAGE_SIZE = 10;
 const EMPTY_COUNTS = { applied: 0, interviewing: 0, offered: 0, rejected: 0, accepted: 0 };
@@ -38,6 +39,7 @@ export function useJobs(userId, statusFilter = null, searchQuery = '', salaryMin
     error: queryError,
     clearError: clearQueryError,
     fetchJobs,
+    isJobsFetchPending,
     refreshStorageSummary,
     invalidateJobsFetches,
     applyStorageSummary,
@@ -48,11 +50,20 @@ export function useJobs(userId, statusFilter = null, searchQuery = '', salaryMin
   const mutationSequenceRef = useRef(0);
   const addMutationInFlightRef = useRef(false);
   const deleteMutationInFlightRef = useRef(false);
+  const activeRef = useRef(Boolean(userId));
+  const generationRef = useRef(0);
+  const fetchJobsOnMount = useDashboardJobsMountRead(fetchJobs);
 
-  // Load all jobs once on mount; all subsequent filtering is client-side at zero API cost
+  // Home unmounts private work on an auth pause. Invalidate its continuations so
+  // an old mutation cannot refresh storage or close a restored same-account draft.
   useEffect(() => {
-    if (userId) fetchJobs();
-  }, [userId, fetchJobs]);
+    activeRef.current = Boolean(userId);
+    if (userId) void fetchJobsOnMount();
+    return () => {
+      activeRef.current = false;
+      generationRef.current += 1;
+    };
+  }, [userId, fetchJobsOnMount]);
 
   // Full filter including selected dates: drives the job table and pagination
   const filteredJobs = useMemo(
@@ -172,11 +183,11 @@ export function useJobs(userId, statusFilter = null, searchQuery = '', salaryMin
     clearError: clearAddError,
   } = useAddJob();
   const {
-    updateJob,
+    updateJob: executeUpdateJob,
     saving: updateSaving,
     error: updateError,
     clearError: clearUpdateError,
-  } = useUpdateJob(handleUpdateJobSuccess);
+  } = useUpdateJob();
   const {
     deleteJob: executeDeleteJob,
     deleting,
@@ -217,15 +228,22 @@ export function useJobs(userId, statusFilter = null, searchQuery = '', salaryMin
    * @returns {Promise<object>} The useAddJob mutation result.
    */
   const addJob = useCallback(async (jobData) => {
-    if (addMutationInFlightRef.current) {
+    if (!activeRef.current || addMutationInFlightRef.current) {
       return { success: false, data: null, storageSummary: null, error: null, skipped: true };
     }
 
     addMutationInFlightRef.current = true;
     const mutationSequence = beginStorageMutation();
+    const generation = generationRef.current;
 
     try {
       const result = await executeAddJob(jobData);
+      if (!activeRef.current || generation !== generationRef.current) {
+        // A committed Add belongs to its retained draft even after a pause.
+        // Keep ordinary success callbacks suppressed; only its live form owner
+        // may reconcile this row without issuing another POST.
+        return { success: false, stale: true, data: result.success ? result.data : null };
+      }
 
       if (result.success && result.data) {
         handleAddJobSuccess(result.data, result.storageSummary, mutationSequence);
@@ -238,6 +256,21 @@ export function useJobs(userId, statusFilter = null, searchQuery = '', salaryMin
   }, [executeAddJob, beginStorageMutation, handleAddJobSuccess]);
 
   /**
+   * Save an edit only from a live workspace and ignore pre-pause completions.
+   * id/updates identify the edit; stale saves never close a retained draft.
+   */
+  const updateJob = useCallback(async (id, updates) => {
+    if (!activeRef.current) return { success: false, skipped: true };
+    const generation = generationRef.current;
+    const result = await executeUpdateJob(id, updates);
+    if (!activeRef.current || generation !== generationRef.current) {
+      return { success: false, stale: true };
+    }
+    if (result.success) handleUpdateJobSuccess(id, updates);
+    return result;
+  }, [executeUpdateJob, handleUpdateJobSuccess]);
+
+  /**
    * Deletes a job and applies local list/storage updates on success.
    *
    * Purpose: use a fresh DELETE response summary when present, while
@@ -247,15 +280,19 @@ export function useJobs(userId, statusFilter = null, searchQuery = '', salaryMin
    * @returns {Promise<object>} The useDeleteJob mutation result.
    */
   const deleteJob = useCallback(async (id) => {
-    if (deleteMutationInFlightRef.current) {
+    if (!activeRef.current || deleteMutationInFlightRef.current) {
       return { success: false, storageSummary: null, error: null, skipped: true };
     }
 
     deleteMutationInFlightRef.current = true;
     const mutationSequence = beginStorageMutation();
+    const generation = generationRef.current;
 
     try {
       const result = await executeDeleteJob(id);
+      if (!activeRef.current || generation !== generationRef.current) {
+        return { success: false, stale: true };
+      }
 
       if (result.success) {
         handleDeleteJobSuccess(id, result.storageSummary, mutationSequence);
@@ -282,6 +319,7 @@ export function useJobs(userId, statusFilter = null, searchQuery = '', salaryMin
     deleteJob,
     refreshStorageSummary,
     refetch: fetchJobs,
+    isJobsFetchPending,
     currentPage,
     totalCount: filteredJobs.length,
     totalJobs: allJobs.length,
