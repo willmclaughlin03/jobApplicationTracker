@@ -1,10 +1,11 @@
 import { useState } from 'react';
+import { useDashboardState } from '../contexts/DashboardStateContext';
 import { JobFormFields, INITIAL_FORM_DATA } from './forms/index.js';
 import Spinner from './Spinner.jsx';
 import { COMPANY_MAX_LENGTH, POSITION_MAX_LENGTH, NOTES_MAX_LENGTH, SALARY_MAX_VALUE } from '../../shared/validations/jobSchema.js';
 
 export default function JobForm({ onSubmit, onCancel, saving }) {
-  const [formData, setFormData] = useState(INITIAL_FORM_DATA);
+  const [formData, setFormData] = useDashboardState('addDraft', INITIAL_FORM_DATA);
   const [fieldErrors, setFieldErrors] = useState({});
 
   const handleChange = (e) => {

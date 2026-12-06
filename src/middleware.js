@@ -7,7 +7,7 @@
  * 2. Redirect unauthenticated users to /login on protected routes, preventing
  *    the page shell (layout, sidebar, labels) from reaching the browser.
  *
- * Public routes (/login, /auth/callback, and custom error pages) and unmatched
+ * Public routes (/, /login, /auth/callback, and custom error pages) and unmatched
  * page paths bypass Supabase construction entirely. Unmatched paths continue
  * to Next.js so the real route or 404 behavior remains authoritative.
  *
@@ -41,6 +41,7 @@ export const ROUTE_POLICY = Object.freeze({
 });
 
 const PUBLIC_PATHS = [
+  { path: '/', allowSubpaths: false },
   { path: '/login', allowSubpaths: false },
   { path: '/auth/callback', allowSubpaths: false },
   ...ERROR_STATUS_CODES.map((statusCode) => ({ path: `/${statusCode}`, allowSubpaths: false })),
@@ -83,8 +84,7 @@ export function classifyRoutePolicy(pathname) {
     return ROUTE_POLICY.PUBLIC;
   }
 
-  if (pathname === '/'
-      || PROTECTED_NAMESPACES.some((namespace) => isRouteOrSubpath(pathname, namespace))) {
+  if (PROTECTED_NAMESPACES.some((namespace) => isRouteOrSubpath(pathname, namespace))) {
     return ROUTE_POLICY.PROTECTED;
   }
 
@@ -94,7 +94,7 @@ export function classifyRoutePolicy(pathname) {
 /**
  * Determines whether a page route should bypass the auth redirect.
  *
- * Purpose: Keep login, OAuth callback, and branded error pages reachable while
+ * Purpose: Keep the homepage, login, callback, and branded errors reachable while
  * preserving fail-closed auth gating for the rest of the app shell.
  *
  * @param {string} pathname - Incoming request pathname from NextRequest.
