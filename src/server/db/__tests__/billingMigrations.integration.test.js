@@ -469,6 +469,34 @@ const BILLING_SQL_STATEMENT_TIMEOUT_MS = 8_000;
 const BILLING_SQL_REQUEST_TIMEOUT_MS = 10_000;
 
 /**
+ * Wait for PostgREST to enforce exec_sql's timeout after its schema reload.
+ * execSql runs a separate sleep just beyond the eight-second server limit;
+ * successful sleeps mean stale metadata, while only SQLSTATE 57014 is ready.
+ * Bound retries and each transport, and propagate unrelated errors immediately.
+ */
+async function waitForBillingSqlTimeout(execSql) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      await execSql('SELECT pg_catalog.pg_sleep(8.1)', {
+        timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS,
+      });
+    } catch (error) {
+      if (error?.code === '57014') return;
+      throw error;
+    }
+
+    if (attempt < 2) {
+      await new Promise(
+        /** Let the schema reload progress before the next independent probe. */
+        (resolve) => setTimeout(resolve, 250)
+      );
+    }
+  }
+
+  throw new Error('PostgREST did not activate the exec_sql statement timeout.');
+}
+
+/**
  * Abort and await a timed-out SQL transport before allowing fixture cleanup.
  * run receives the actual fetch AbortSignal; timeoutMs includes schema retries.
  * An HTTP abort does not prove PostgreSQL stopped, so allow one enforced server
@@ -504,6 +532,60 @@ describe('billing SQL request deadlines', () => {
   beforeEach(() => jest.useFakeTimers());
   /** Restore real timers so integration polling is unaffected. */
   afterEach(() => jest.useRealTimers());
+
+  /** A late schema reload must be ready before the timed regression starts. */
+  test('polls separately until the server cancels the readiness probe', async () => {
+    const execSql = jest.fn()
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce({ code: '57014' });
+    const ready = waitForBillingSqlTimeout(execSql);
+    const resolved = expect(ready).resolves.toBeUndefined();
+
+    await jest.advanceTimersByTimeAsync(249);
+    expect(execSql).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(1);
+    await resolved;
+
+    expect(execSql).toHaveBeenCalledTimes(2);
+    expect(execSql).toHaveBeenLastCalledWith('SELECT pg_catalog.pg_sleep(8.1)', {
+      timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS,
+    });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /** Already-active server cancellation needs no retry or polling timer. */
+  test('accepts an immediately active server timeout', async () => {
+    const execSql = jest.fn().mockRejectedValue({ code: '57014' });
+    await expect(waitForBillingSqlTimeout(execSql)).resolves.toBeUndefined();
+    expect(execSql).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /** A reload that never takes effect must fail setup after bounded attempts. */
+  test('fails readiness when the server never cancels a probe', async () => {
+    const execSql = jest.fn().mockResolvedValue([]);
+    const rejected = expect(waitForBillingSqlTimeout(execSql)).rejects.toThrow(
+      'PostgREST did not activate the exec_sql statement timeout.'
+    );
+    await jest.runAllTimersAsync();
+    await rejected;
+    expect(execSql).toHaveBeenCalledTimes(3);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  test.each([
+    ['SQL failure', { code: '42501' }],
+    ['client cancellation', Object.assign(new Error('aborted'), { name: 'AbortError' })],
+  ])(
+    'does not treat %s as timeout readiness',
+    /** Only a server query cancellation proves readiness; other failures stop. */
+    async (_label, error) => {
+      const execSql = jest.fn().mockRejectedValue(error);
+      await expect(waitForBillingSqlTimeout(execSql)).rejects.toBe(error);
+      expect(execSql).toHaveBeenCalledTimes(1);
+      expect(jest.getTimerCount()).toBe(0);
+    }
+  );
 
   /** Successful SQL requests must release their deadline timer immediately. */
   test('clears the timer after a successful request', async () => {
@@ -1240,6 +1322,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     });
   }
 
+  // Allow setup plus three readiness attempts; individual tests stay at 30s.
   beforeAll(async () => {
     const { createClient } = await import('@supabase/supabase-js');
 
@@ -1290,12 +1373,13 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
       ALTER FUNCTION public.exec_sql(text) SET lock_timeout = '2s';
     `);
     await reloadPostgrestSchema();
+    await waitForBillingSqlTimeout(execSql);
 
     clientA = await signInAsUser(createClient, serviceClient, USER_A_EMAIL);
     await signInAsUser(createClient, serviceClient, USER_B_EMAIL);
 
     await clearBaselineRows();
-  });
+  }, 60_000);
 
   /**
    * Exercise PostgREST's hoisted timeout, not merely the function's GUC value.
