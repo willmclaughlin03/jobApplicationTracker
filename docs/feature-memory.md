@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-06` - `Billing timeout probe and failure rehearsal qualification`: Use a dedicated service-only RPC with an unchanged 8.1-second sleep, require success under its initial 12-second limit, then require SQLSTATE 57014 after reloading a five-second limit. Bound setup SQL transports, retain cancellation settlement, clean up the disposable probe, and give the index-failure rehearsal a separate starting state with the contract committed and index repair pending. All 15 offline billing harness tests, focused ESLint, and whitespace checks pass; 61 database-gated tests remain unexecuted because disposable integration configuration is unavailable.
+
 - `2026-12-06` - `Billing timeout readiness for staging evaluation`: Wait for a separate bounded exec_sql probe to return SQLSTATE 57014 after the PostgREST schema reload, before the nine-second regression probe. Preserve the earlier request-deadline and RPC privilege-drift fixes, and route the repair through staging evaluation. All 12 offline billing harness tests, focused ESLint, syntax, and whitespace checks pass; 61 database-gated tests remain unexecuted because the disposable integration configuration is unavailable.
 
 - `2026-12-06` - `Deterministic dashboard session recovery coverage`: Control the focus lookup's rejection so the integration test distinguishes pending authenticated revalidation from unavailable-session retries. Preserve assertions for inactive private hooks, retained drafts, duplicate-retry prevention, and successful recovery. All 152 tests across four related suites, repository-wide ESLint, and whitespace checks pass.

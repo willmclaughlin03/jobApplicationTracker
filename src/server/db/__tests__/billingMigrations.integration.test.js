@@ -467,22 +467,28 @@ async function runBaselineBillingCleanup({
 
 const BILLING_SQL_STATEMENT_TIMEOUT_MS = 8_000;
 const BILLING_SQL_REQUEST_TIMEOUT_MS = 10_000;
+const BILLING_SQL_PROBE_INITIAL_TIMEOUT_MS = 12_000;
 
 /**
- * Wait for PostgREST to enforce exec_sql's timeout after its schema reload.
- * execSql runs a separate sleep just beyond the eight-second server limit;
- * successful sleeps mean stale metadata, while only SQLSTATE 57014 is ready.
+ * Wait for the dedicated RPC's timeout metadata after each schema reload.
+ * probe always sleeps 8.1 seconds: it must succeed with the initial 12-second
+ * limit before expectTimeout requires cancellation with the five-second limit.
+ * This rules out the platform's default eight-second timeout as false readiness.
  * Bound retries and each transport, and propagate unrelated errors immediately.
  */
-async function waitForBillingSqlTimeout(execSql) {
+async function waitForBillingSqlTimeout(probe, { expectTimeout = true } = {}) {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      await execSql('SELECT pg_catalog.pg_sleep(8.1)', {
+      await probe({
         timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS,
       });
+      if (!expectTimeout) return;
     } catch (error) {
-      if (error?.code === '57014') return;
-      throw error;
+      if (error?.code === '57014') {
+        if (expectTimeout) return;
+      } else if (error?.code !== 'PGRST202') {
+        throw error;
+      }
     }
 
     if (attempt < 2) {
@@ -493,7 +499,9 @@ async function waitForBillingSqlTimeout(execSql) {
     }
   }
 
-  throw new Error('PostgREST did not activate the exec_sql statement timeout.');
+  throw new Error(expectTimeout
+    ? 'PostgREST did not activate the billing timeout probe cancellation.'
+    : 'PostgREST did not activate the billing timeout probe successful baseline.');
 }
 
 /**
@@ -501,9 +509,14 @@ async function waitForBillingSqlTimeout(execSql) {
  * run receives the actual fetch AbortSignal; timeoutMs includes schema retries.
  * An HTTP abort does not prove PostgreSQL stopped, so allow one enforced server
  * statement window after abort for an already-dispatched transaction to unwind.
+ * statementTimeoutMs allows the dedicated probe's longer initial server window.
  * Clears its request timer on every path and never races an abandoned promise.
  */
-async function withBillingSqlDeadline(run, timeoutMs) {
+async function withBillingSqlDeadline(
+  run,
+  timeoutMs,
+  statementTimeoutMs = BILLING_SQL_STATEMENT_TIMEOUT_MS
+) {
   const controller = new AbortController();
   const timer = setTimeout(
     /** Cancel the underlying RPC transport when its request budget expires. */
@@ -519,7 +532,7 @@ async function withBillingSqlDeadline(run, timeoutMs) {
     if (controller.signal.aborted) {
       await new Promise(
         /** Let the server's statement timeout release any remaining SQL locks. */
-        (resolve) => setTimeout(resolve, BILLING_SQL_STATEMENT_TIMEOUT_MS)
+        (resolve) => setTimeout(resolve, statementTimeoutMs)
       );
     }
   }
@@ -547,7 +560,7 @@ describe('billing SQL request deadlines', () => {
     await resolved;
 
     expect(execSql).toHaveBeenCalledTimes(2);
-    expect(execSql).toHaveBeenLastCalledWith('SELECT pg_catalog.pg_sleep(8.1)', {
+    expect(execSql).toHaveBeenLastCalledWith({
       timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS,
     });
     expect(jest.getTimerCount()).toBe(0);
@@ -565,11 +578,41 @@ describe('billing SQL request deadlines', () => {
   test('fails readiness when the server never cancels a probe', async () => {
     const execSql = jest.fn().mockResolvedValue([]);
     const rejected = expect(waitForBillingSqlTimeout(execSql)).rejects.toThrow(
-      'PostgREST did not activate the exec_sql statement timeout.'
+      'PostgREST did not activate the billing timeout probe cancellation.'
     );
     await jest.runAllTimersAsync();
     await rejected;
     expect(execSql).toHaveBeenCalledTimes(3);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /** A platform timeout or stale function cache cannot establish the baseline. */
+  test('waits for the same probe to succeed before lowering its timeout', async () => {
+    const probe = jest.fn()
+      .mockRejectedValueOnce({ code: 'PGRST202' })
+      .mockRejectedValueOnce({ code: '57014' })
+      .mockResolvedValueOnce(null);
+    const ready = waitForBillingSqlTimeout(probe, { expectTimeout: false });
+    const resolved = expect(ready).resolves.toBeUndefined();
+    await jest.advanceTimersByTimeAsync(249);
+    expect(probe).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(250);
+    expect(probe).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    await resolved;
+    expect(probe).toHaveBeenCalledTimes(3);
+    expect(probe).toHaveBeenLastCalledWith({ timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /** Repeated default-role cancellation must fail before changing the setting. */
+  test('rejects a baseline that never completes beyond eight seconds', async () => {
+    const probe = jest.fn().mockRejectedValue({ code: '57014' });
+    const rejected = expect(waitForBillingSqlTimeout(probe, { expectTimeout: false }))
+      .rejects.toThrow('PostgREST did not activate the billing timeout probe successful baseline.');
+    await jest.runAllTimersAsync();
+    await rejected;
+    expect(probe).toHaveBeenCalledTimes(3);
     expect(jest.getTimerCount()).toBe(0);
   });
 
@@ -607,10 +650,14 @@ describe('billing SQL request deadlines', () => {
    * Model an abort-aware transport that takes time to settle after cancellation.
    * Neither the client deadline nor abort alone may let cleanup run early.
    */
-  test.each([1_000, BILLING_SQL_REQUEST_TIMEOUT_MS])(
-    'awaits transport settlement and SQL rollback after the %i ms deadline',
-    /** Exercise both the catalog-poll budget and blocker/claim request budget. */
-    async (timeoutMs) => {
+  test.each([
+    [1_000, BILLING_SQL_STATEMENT_TIMEOUT_MS],
+    [BILLING_SQL_REQUEST_TIMEOUT_MS, BILLING_SQL_STATEMENT_TIMEOUT_MS],
+    [BILLING_SQL_REQUEST_TIMEOUT_MS, BILLING_SQL_PROBE_INITIAL_TIMEOUT_MS],
+  ])(
+    'awaits transport settlement after the %i ms deadline and %i ms SQL window',
+    /** Cover catalog polls, claims, and the probe's longer initial SQL window. */
+    async (timeoutMs, statementTimeoutMs) => {
       let signal;
       let rejectRequest;
       let settled = false;
@@ -624,7 +671,8 @@ describe('billing SQL request deadlines', () => {
             (_resolve, reject) => { rejectRequest = reject; }
           );
         },
-        timeoutMs
+        timeoutMs,
+        statementTimeoutMs
       ).finally(
         /** Represent fixture cleanup, which must follow all SQL settlement. */
         () => { settled = true; }
@@ -634,7 +682,7 @@ describe('billing SQL request deadlines', () => {
       expect(signal.aborted).toBe(true);
       expect(settled).toBe(false);
       rejectRequest(error);
-      await jest.advanceTimersByTimeAsync(BILLING_SQL_STATEMENT_TIMEOUT_MS - 1);
+      await jest.advanceTimersByTimeAsync(statementTimeoutMs - 1);
       expect(settled).toBe(false);
       await jest.advanceTimersByTimeAsync(1);
       await rejected;
@@ -716,13 +764,13 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
    * while keeping helper result shapes normalized for callers.
    *
    * @param {string} query SQL statement or migration body to run.
-   * @param {object} options optional transport deadline for concurrency probes.
+   * @param {object} options transport deadline, including setup and schema retries.
    * @returns {Promise<object[]>} normalized row array from normalizeExecSqlRows().
    * Side effects/connections: uses serviceClient.rpc('exec_sql'), retries
    * PostgREST schema-cache lag, waits between retries, and throws setup
    * guidance when the helper RPC is missing.
    */
-  async function execSql(query, { timeoutMs } = {}) {
+  async function execSql(query, { timeoutMs = BILLING_SQL_REQUEST_TIMEOUT_MS } = {}) {
     /** Share one abort signal across schema-cache retries within the deadline. */
     async function run(signal) {
       let lastError = null;
@@ -759,7 +807,27 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
       throw lastError;
     }
 
-    return timeoutMs === undefined ? run() : withBillingSqlDeadline(run, timeoutMs);
+    return withBillingSqlDeadline(run, timeoutMs);
+  }
+
+  /**
+   * Call the fixed 8.1-second probe directly so PostgREST hoists its own setting.
+   * timeoutMs bounds the transport; SQL errors remain intact for readiness checks.
+   * On abort, wait out the probe's longest configured server window before cleanup.
+   */
+  async function callBillingSqlTimeoutProbe({ timeoutMs = BILLING_SQL_REQUEST_TIMEOUT_MS } = {}) {
+    return withBillingSqlDeadline(
+      /** Pass cancellation to the actual RPC and preserve its SQLSTATE. */
+      async (signal) => {
+        const { data, error } = await serviceClient.rpc('billing_sql_timeout_probe')
+          .abortSignal(signal);
+        signal.throwIfAborted();
+        if (error) throw error;
+        return data;
+      },
+      timeoutMs,
+      BILLING_SQL_PROBE_INITIAL_TIMEOUT_MS
+    );
   }
 
   async function reloadPostgrestSchema() {
@@ -1157,8 +1225,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
             join(MIGRATIONS_DIR, migration.filename),
             'utf8'
           );
-          const { error } = await serviceClient.rpc('exec_sql', { query: sql });
-          expect(error).toBeNull();
+          await execSql(sql);
 
           if (
             migration.filename === '011_billing_concurrency_guards.sql'
@@ -1195,8 +1262,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
 
     for (const filename of BILLING_MIGRATION_FILES) {
       const sql = readFileSync(join(MIGRATIONS_DIR, filename), 'utf8');
-      const { error } = await serviceClient.rpc('exec_sql', { query: sql });
-      expect(error).toBeNull();
+      await execSql(sql);
 
       if (
         filename === '011_billing_concurrency_guards.sql'
@@ -1322,7 +1388,9 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     });
   }
 
-  // Allow setup plus three readiness attempts; individual tests stay at 30s.
+  // All setup SQL (including migration/catalog/reload helpers) uses execSql's
+  // 10s request deadline. Allow both three-attempt probes plus setup/auth/cleanup
+  // headroom; individual tests stay at 30s.
   beforeAll(async () => {
     const { createClient } = await import('@supabase/supabase-js');
 
@@ -1366,27 +1434,40 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
       '20261129000100_index_unresolved_checkout_sessions.sql'), 'utf8'));
     // PostgREST hoists the test-only RPC's statement limit before executing SQL;
     // SET statement_timeout inside exec_sql's query would not arm that timer.
-    // Keep this helper bounded for later probes too; it exists only on the
-    // disposable integration target, not in the application migration chain.
+    // Keep exec_sql bounded for later lock probes. A separate service-only RPC
+    // uses limits distinct from the platform's default 8s to verify cache reloads.
     await execSql(`
       ALTER FUNCTION public.exec_sql(text) SET statement_timeout = '8s';
       ALTER FUNCTION public.exec_sql(text) SET lock_timeout = '2s';
+      -- Fixed sleep verifies PostgREST's timeout metadata without arbitrary SQL.
+      CREATE OR REPLACE FUNCTION public.billing_sql_timeout_probe()
+      RETURNS void LANGUAGE sql SECURITY INVOKER
+      SET search_path = pg_catalog
+      SET statement_timeout = '${BILLING_SQL_PROBE_INITIAL_TIMEOUT_MS}ms'
+      AS $probe$ SELECT pg_catalog.pg_sleep(8.1); $probe$;
+      REVOKE ALL ON FUNCTION public.billing_sql_timeout_probe() FROM PUBLIC, anon, authenticated;
+      GRANT EXECUTE ON FUNCTION public.billing_sql_timeout_probe() TO service_role;
     `);
     await reloadPostgrestSchema();
-    await waitForBillingSqlTimeout(execSql);
+    await waitForBillingSqlTimeout(callBillingSqlTimeoutProbe, { expectTimeout: false });
+    await execSql(`
+      ALTER FUNCTION public.billing_sql_timeout_probe() SET statement_timeout = '5s';
+    `);
+    await reloadPostgrestSchema();
+    await waitForBillingSqlTimeout(callBillingSqlTimeoutProbe);
 
     clientA = await signInAsUser(createClient, serviceClient, USER_A_EMAIL);
     await signInAsUser(createClient, serviceClient, USER_B_EMAIL);
 
     await clearBaselineRows();
-  }, 60_000);
+  }, 120_000);
 
   /**
-   * Exercise PostgREST's hoisted timeout, not merely the function's GUC value.
-   * The server must cancel sleep before the client's ten-second abort deadline.
+   * Repeat the baseline's 8.1-second RPC after PostgREST loads the five-second
+   * limit. Server cancellation must precede the client's ten-second deadline.
    */
-  test('exec_sql enforces its server deadline before client cancellation', async () => {
-    await expect(execSql('SELECT pg_catalog.pg_sleep(9)', {
+  test('the dedicated RPC enforces its reloaded timeout before client cancellation', async () => {
+    await expect(callBillingSqlTimeoutProbe({
       timeoutMs: BILLING_SQL_REQUEST_TIMEOUT_MS,
     })).rejects.toMatchObject({ code: '57014' });
   });
@@ -1442,6 +1523,14 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     if (!serviceClient) return;
 
     await runIntegrationCleanup([
+      {
+        label: 'billing SQL timeout probe',
+        /** Remove the disposable RPC and its cached metadata even after setup fails. */
+        cleanup: () => execSql(`
+          DROP FUNCTION IF EXISTS public.billing_sql_timeout_probe();
+          NOTIFY pgrst, 'reload schema';
+        `),
+      },
       ...[...cleanupEventIds].map((eventId) => ({
         label: 'stripe event receipt rows',
         cleanup: () => serviceClient

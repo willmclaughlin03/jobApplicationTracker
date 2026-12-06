@@ -175,11 +175,17 @@ the migration files, retaining hashes of the unmodified release files:
    runner. Require failure, no contract-repair ledger entry, and unchanged
    pre-attempt function/ACL/column state. Restore the exact release file and
    retry; require its corrected catalog and ledger entry.
-2. Exercise index creation with that index absent in the disposable database
-   only. Append a deliberate exception to the scratch index repair. Require
-   the preceding contract transaction and its ledger entry to remain committed,
-   with no index-repair ledger entry and no partially committed new index.
-   Restore the exact index file and retry successfully.
+2. Use a separate disposable starting state with contract repair
+   `20261130022403` committed and index repair `20261130022406` still pending
+   (never applied). Do not reuse step 1's completed retry if it also applied the
+   index repair. The earlier November migration already creates the index, so
+   remove only `public.billing_checkout_sessions_unresolved_user_plan_idx` in
+   this disposable state; keep the contract repair and its ledger entry intact.
+   Verify the index object is absent and `20261130022406` is pending before
+   appending a deliberate exception to the scratch index repair. Run the normal
+   runner and require failure, the contract repair's catalog state and ledger
+   entry still committed, no index-repair ledger entry, and no partially
+   committed new index. Restore the exact index file and retry successfully.
 3. Observe transaction/lock boundaries with a separate PostgreSQL connection:
    the column transaction must release its ACCESS EXCLUSIVE lock before the
    index scan. Record the chosen runner version and evidence; separate filenames
