@@ -70,6 +70,181 @@ database. Record target-specific column checks, SQL concurrency results, migrati
 qualification, and deployment evidence before removing the cutover gate. This is
 pre-production; no current paid-user regression is being claimed.
 
+## Installed-contract repair preparation (2026-11-29)
+
+This section records local repair preparation, not database qualification or
+cutover approval. The owner-confirmed application database is
+`apxfjggdcybjticrnbpk`, used by the selected deployment
+`https://job-application-tracker-iqb6pvjsv-track-the-app.vercel.app/` at application
+commit `2b8401538e3237faff83ae6c162c7a8e82b54ffb`. The repair PR branches from that
+`main` commit, whose tree matches reviewed staging
+`2167907572b843f852cee0cc724930a985f6d643`.
+Reconfirm that attribution and the installed catalog before any later cutover.
+
+Read-only inspection found the three July ledger entries, the July claim/storage
+function bodies, and no `resolved_at` column, resolution RPC, or unresolved-session
+index. The existing reviewed functions retain postgres ownership, invoker
+security, pinned search paths, and service-only effective execution permissions.
+This confirms application/database drift; no customer/payment rows or live
+provider scenarios were inspected to establish it. Pre-production still has no
+paid users under the owner's statement.
+
+### Recover history, then retain every pending migration
+
+`20260729000000_harden_public_function_acl.sql` was absent from the committed
+checkout although its version was already installed. Its recovered contents are
+the seven ordered SQL statements from that exact migration-history record, with
+statement terminators restored. The main checkout's unrelated uncommitted file
+was not used as the repair source. This is history recovery, not a new migration
+or permission to edit the hosted ledger. Preserve its original BEGIN/COMMIT and
+qualify that historical transaction behavior on fresh replay.
+
+CLI 2.109.1 generated the two forward filenames (timestamps are UTC). Its
+`migration new --help`, `migration list --help`, `db push --help`,
+`db reset --help`, and `test db --help` were inspected before documenting the
+commands below. No SQL was applied during local preparation.
+
+| Version | Responsibility | Expected action on the inspected application database |
+| --- | --- | --- |
+| `20260713000000` | Authoritative baseline | Already recorded: skip |
+| `20260713000100` | July schema reconciliation | Already recorded: skip |
+| `20260729000000` | Recovered public-function ACL history | Already recorded: skip |
+| `20261127000000` | Reviewed Free resolver/create-job policy | Pending: apply |
+| `20261129000000` | Resolution column, claim and resolution RPC | Pending: apply and commit |
+| `20261129000100` | Original unresolved-session index | Pending: apply in its own transaction |
+| `20261130022403` | Forward billing compatibility contract repair | Apply in its own transaction |
+| `20261130022406` | Forward unresolved-session index repair/check | Apply after the contract transaction commits |
+
+The normal runner must see this complete ordered chain. The forward files
+deliberately reassert the reviewed November contract; they do not replace those
+pending migrations. Never replay the July baseline on the application database,
+skip the pending November versions, or mark unexecuted SQL as applied.
+
+The contract repair requires the postgres actor and expected existing ownership
+and column shape. It installs the four reviewed function bodies, keeps invoker
+security/search paths/service-only permissions, and adds the nullable timestamp
+without a default or backfill. It never resolves historical reservations by
+guessing and does not rewrite customer, subscription, checkout, job, or payment
+rows. Free creation remains limited to 300 active / 1,000 retained jobs.
+
+The separate index file preserves
+`(user_id, plan, created_at DESC, id DESC)` and
+`status IN ('complete', 'expired') AND resolved_at IS NULL`. An already-correct
+index is retained; the catalog postcondition rejects a wrong table, key/order,
+predicate, or invalid/unready index rather than treating its name as sufficient.
+An unexpected existing object requires a new reviewed correction, not an
+automatic drop. Use ordinary CREATE INDEX, never CONCURRENTLY inside a runner
+transaction, and never combine the column/contract and index transactions.
+
+### Disposable qualification: separate approval required
+
+Name and explicitly approve the disposable target before running any commands in
+this subsection. Never point them at `apxfjggdcybjticrnbpk`. Database credentials
+stay in the approved environment/connection mechanism, not command text, chat,
+logs, or this document. Do not read .env files or install arbitrary-SQL helpers
+on the application database.
+
+For an explicitly approved **local disposable Supabase stack**, these are the
+CLI commands for fresh replay, final pgTAP checks, and a separate July-state
+upgrade rehearsal:
+
+```text
+supabase db reset --local --no-seed
+supabase test db --local supabase/tests/authoritative_baseline.test.sql
+supabase db reset --local --no-seed --version 20260729000000
+supabase db push --local --dry-run
+supabase db push --local
+supabase migration list --local
+supabase test db --local supabase/tests/authoritative_baseline.test.sql
+```
+
+The pgTAP file's corrected expectations describe the complete final chain,
+including 15 functions, resolved_at, and 17 non-constraint indexes. Run it after
+the complete chain and before installing the restricted test-only exec_sql
+helper. It is not a July-only schema test. The recovered July ACL preflight also
+requires its historical function inventory, so that helper must be absent during
+fresh replay. A local stack does not satisfy the trusted workflow's independently
+named HTTPS Supabase test-project boundary.
+
+Qualify the actual runner's failure behavior using a disposable scratch copy of
+the migration files, retaining hashes of the unmodified release files:
+
+1. After the three November files have been applied, seed a known stale function
+   definition in the disposable database only. In the scratch copy, append a
+   deliberate SQL exception to the contract repair. Run the normal migration
+   runner. Require failure, no contract-repair ledger entry, and unchanged
+   pre-attempt function/ACL/column state. Restore the exact release file and
+   retry; require its corrected catalog and ledger entry.
+2. Use a separate disposable starting state with contract repair
+   `20261130022403` committed and index repair `20261130022406` still pending
+   (never applied). Do not reuse step 1's completed retry if it also applied the
+   index repair. The earlier November migration already creates the index, so
+   remove only `public.billing_checkout_sessions_unresolved_user_plan_idx` in
+   this disposable state; keep the contract repair and its ledger entry intact.
+   Verify the index object is absent and `20261130022406` is pending before
+   appending a deliberate exception to the scratch index repair. Run the normal
+   runner and require failure, the contract repair's catalog state and ledger
+   entry still committed, no index-repair ledger entry, and no partially
+   committed new index. Restore the exact index file and retry successfully.
+3. Observe transaction/lock boundaries with a separate PostgreSQL connection:
+   the column transaction must release its ACCESS EXCLUSIVE lock before the
+   index scan. Record the chosen runner version and evidence; separate filenames
+   or separate exec_sql RPCs alone do not prove runner transaction behavior.
+4. Repeat the clean runner with no pending migrations and verify the final
+   catalog and synthetic fixture preservation. Restore scratch files to their
+   release hashes. No hosted ledger surgery is part of rollback/retry testing.
+
+Install the restricted exec_sql helper only on the approved disposable integration
+project, after clean chain/catalog qualification. Reuse
+`migrations.integration.test.js`, `billingMigrations.integration.test.js`, and
+`jobsStorageDegradationFinal.integration.test.js`. New A1b/A1c assertions compare
+actual installed bodies against the original reviewed November sources and verify
+column/index/security metadata. The two new lock-contention cases require a
+visible held lock and a genuine waiting claim on a separate backend before
+changing the fixture; they have bounded waits and settle requests before cleanup.
+They require the disposable helper actor to inspect pg_locks/pg_stat_activity.
+
+Retain the existing provider-reconciliation reservation, durable completion and
+expiration, competing-claim, stale-eligibility, Free quota, archive, restore,
+locked-row deletion, and authorized export cases. Free/sync-pending states must
+not acquire Premium entitlement, restoration, automatic overflow locking, or
+broader locked-row deletion. Mock passes do not establish these PostgreSQL claims.
+Some existing suites replay historical SQL during setup, so collect the final
+runner-installed catalog evidence **before** those suites as well.
+
+The trusted GitHub workflow remains restricted to the exact staging ref and the
+`integration-test` environment. It must contain the reviewed repair commit
+before its results can qualify this change; publication/merge is a separate
+authorization. RUN_DESTRUCTIVE_DB_INTEGRATION must be absent before preflight;
+the trusted runner supplies it only to its test child:
+
+```text
+node scripts/run-trusted-integration.js --prove-project-ref-refusal
+node scripts/run-trusted-integration.js --preflight-only
+node scripts/run-trusted-integration.js
+```
+
+### Hosted cutover remains separately authorized
+
+After disposable qualification, prepare approval for this exact target, migration
+artifact, traffic/worker pause, provider scenarios, observation window, and
+compatible-pair recovery. Follow the cutover above: drain in-flight work, keep
+unprocessed Stripe deliveries retryable, apply the full pending sequence, verify
+the four installed bodies/security boundaries and the column/index, establish
+PostgREST schema readiness, confirm every instance/worker uses the compatible
+contract, then run approved authenticated/provider-backed smoke scenarios before
+resuming traffic. A cache refresh cannot install missing SQL.
+
+If an intermediate migration fails, keep traffic paused and inspect the ledger
+and actual catalog. Retry only after understanding which transactions committed;
+do not roll back only one side of an incompatible app/database pair. Preserve
+unresolved reservations and durable resolution evidence.
+
+Local preparation does not qualify portal/catalog price-policy parity,
+PostgREST cache contents, or the deployed abandoned-Checkout-to-Free-create
+scenario. The isolated REPL-history documentation correction remains separate.
+GATE-1 is OPEN, GATE-5A is UNPASSED, and billing rollout/cutover is unqualified.
+
 ## Scope
 
 Phase 2 covers the database layer only:
