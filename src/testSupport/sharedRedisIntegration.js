@@ -1,4 +1,5 @@
 const { createHash, randomUUID } = require('node:crypto');
+const { performance } = require('node:perf_hooks');
 
 // Reviewed @upstash/ratelimit 2.0.8 single-region fixedWindow.limit script.
 // It touches KEYS[1], optionally reads KEYS[2], increments once and sets the
@@ -54,6 +55,7 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
     && typeof url === 'string' && url.length > 0 && typeof token === 'string' && token.length > 0;
   const prefix = configured ? `integration-test:${runId}:${suite}:${randomUUID()}:` : '';
   const owned = new Set();
+  const submissions = new Set();
   const pending = new Set();
   const failures = new Set();
   let ownedBytes = 0;
@@ -121,16 +123,20 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
   }
 
   /** Preserve only the SDK's reviewed NOSCRIPT fallback; sanitize all other errors. */
-  function sanitizeResponse(response, batch) {
-    const replies = Array.isArray(response) ? response : [response];
+  function sanitizeResponse(response, batch, path) {
+    const batched = path.length === 1 && ['pipeline', 'multi-exec'].includes(path[0]);
+    if (batched ? !Array.isArray(response)
+      : !response || typeof response !== 'object' || Array.isArray(response)) refuse('invalid_response');
+    const replies = batched ? response : [response];
     if (replies.length !== batch.length) refuse('invalid_response');
     const safe = replies.map(
       /** Remove provider diagnostics before the SDK can embed them in exceptions. */
       (reply, index) => {
-        if (!reply || typeof reply !== 'object') return refuse('invalid_response');
+        if (!reply || typeof reply !== 'object' || Array.isArray(reply)) return refuse('invalid_response');
         if (!reply.error) {
           // The SDK's base64 decoder also maps a missing result to undefined.
           if (!Object.hasOwn(reply, 'result') || reply.result === undefined) return refuse('invalid_response');
+          if (batch[index][0] === 'set' && reply.result !== 'OK') return refuse('invalid_response');
           return { result: reply.result };
         }
         if (batch[index][0] === 'evalsha' && /^NOSCRIPT(?:\s|$)/.test(String(reply.error))) {
@@ -140,7 +146,7 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
         return { error: 'Shared Redis integration: command_failed' };
       }
     );
-    return Array.isArray(response) ? safe : safe[0];
+    return batched ? safe : safe[0];
   }
 
   /**
@@ -155,7 +161,7 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
         ...req,
         /** Use a fresh function-valued signal so the SDK throws on timeout. */
         signal: () => AbortSignal.timeout(timeoutMs),
-      }), batch);
+      }), batch, req.path);
     } catch {
       failures.add('unsettled_remote_outcome');
       throw safeError('request_failed');
@@ -201,8 +207,9 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
       || owned.size + newKeys > bounds.keys || ownedBytes + newBytes > bounds.ownedKeyBytes
       || bytes > bounds.bodyBytes || bodyBytes + bytes > bounds.totalBodyBytes
       || pending.size >= bounds.concurrentRequests) refuse('resource_bound');
-    if (startedAt !== undefined && Date.now() - startedAt >= bounds.durationMs) refuse('time_bound');
-    startedAt ??= Date.now();
+    const now = performance.now();
+    if (startedAt !== undefined && now - startedAt >= bounds.durationMs) refuse('time_bound');
+    startedAt ??= now;
     requests++;
     commands += batch.length;
     bodyBytes += bytes;
@@ -212,6 +219,31 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
     const operation = dispatch(next, { body, path: batched ? path : [] }, rewritten);
     pending.add(operation);
     try { return await operation; } finally { pending.delete(operation); }
+  }
+
+  /** Track public SDK promises, including fluent batch clients, before deferred dispatch. */
+  function trackSubmissions(client) {
+    return new Proxy(client, {
+      /** Observe SDK calls while retaining properties and fluent pipeline chaining. */
+      get(target, property, receiver) {
+        const value = Reflect.get(target, property);
+        if (typeof value !== 'function') return value;
+        /** Record settlement without replacing command execution or its returned promise. */
+        return (...args) => {
+          const result = value.apply(target, args);
+          if (['pipeline', 'multi', 'autoPipeline'].includes(property)) return trackSubmissions(result);
+          if (result === target) return receiver;
+          if (result && typeof result.then === 'function') {
+            const operation = Promise.resolve(result);
+            submissions.add(operation);
+            /** Remove settled calls on either outcome before the caller resumes. */
+            const settled = () => { submissions.delete(operation); };
+            operation.then(settled, settled);
+          }
+          return result;
+        };
+      },
+    });
   }
 
   /**
@@ -229,6 +261,7 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
           /** Route this client's serialized SDK calls through the suite owner. */
           (req, next) => middleware(req, next, selectedTarget)
         );
+        return trackSubmissions(this);
       }
     };
   }
@@ -240,16 +273,20 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
   }
 
   /**
-   * Close dispatch, settle tracked client work, then attempt DEL and EXISTS for
-   * every recorded key. Cleanup has its own reserve: at most 2*ceil(keys/32)
-   * requests (8 by default), each <= the total owned-key byte bound plus framing.
+   * Callers must await all submitted SDK calls before cleanup; premature cleanup
+   * fails, closes dispatch, and settles tracked work before exact-key DEL/EXISTS.
+   * Cleanup has a separate reserve: at most 2*ceil(keys/batchCommands) requests
+   * (8 by default). Each JSON body is <= 6*ownedKeyBytes + 14*batchCommands + 1
+   * bytes (197057 by default): escaping may expand raw key bytes sixfold, with
+   * EXISTS command framing costing at most 14 bytes per key plus one outer byte.
    * Failed deletion does not skip verification or later batches. There is no scan,
    * flush, retry, script-cache mutation or claim of remote settlement after abort.
    */
   async function finishCleanup() {
     state = 'closing';
-    await Promise.allSettled([...pending]);
-    const deadline = Date.now() + bounds.cleanupDurationMs;
+    if (submissions.size > 0 || pending.size > 0) failures.add('unawaited_submission');
+    await Promise.allSettled([...submissions, ...pending]);
+    const deadline = performance.now() + bounds.cleanupDurationMs;
     const keys = [...owned];
     for (let offset = 0; offset < keys.length; offset += bounds.batchCommands) {
       const chunk = keys.slice(offset, offset + bounds.batchCommands);
@@ -258,7 +295,7 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
           /** Use recorded physical keys directly; do not namespace them a second time. */
           (key) => [command, key]
         );
-        const remainingMs = deadline - Date.now();
+        const remainingMs = Math.floor(deadline - performance.now());
         if (remainingMs <= 0) { failures.add('cleanup_time_bound'); continue; }
         try {
           cleanupRequests++;
@@ -272,7 +309,7 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
         } catch { failures.add('cleanup_unverified'); }
       }
     }
-    if (Date.now() >= deadline) failures.add('cleanup_time_bound');
+    if (performance.now() >= deadline) failures.add('cleanup_time_bound');
     state = 'closed';
     if (failures.size > 0) throw safeError([...failures].join(', '));
     return summary();
