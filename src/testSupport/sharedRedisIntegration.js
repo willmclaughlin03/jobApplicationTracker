@@ -238,7 +238,15 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
             submissions.add(operation);
             /** Remove settled calls on either outcome before the caller resumes. */
             const settled = () => { submissions.delete(operation); };
-            operation.then(settled, settled);
+            operation.then(settled,
+              /** Latch SDK failures before removal, exempting only sanitized NOSCRIPT fallback. */
+              (error) => {
+                const noScript = error instanceof Error
+                  && /^(?:Command failed: |Command \d+ \[ evalsha \] failed: )?NOSCRIPT$/.test(error.message);
+                if (!noScript) failures.add('submission_failed');
+                settled();
+              }
+            );
           }
           return result;
         };
