@@ -281,6 +281,47 @@ describe('shared Redis integration boundary', () => {
     await expect(owner.cleanup()).rejects.toThrow('command_failed');
   });
 
+  it.each([true, false])('rejects a missing reply result with auto-pipelining=%s',
+    /** A lost write acknowledgement stays ambiguous even after successful cleanup. */
+    async (enableAutoPipelining) => {
+      const owner = scope();
+      /** Execute the write but omit its result, including through SDK decoding. */
+      intercept = async (batch) => {
+        batch.forEach(execute);
+        return response(enableAutoPipelining ? [{}] : {});
+      };
+      await expect(client(owner, { enableAutoPipelining }).set('a', 'value', { ex: 60 }))
+        .rejects.toThrow('request_failed');
+      intercept = undefined;
+      await expect(owner.cleanup()).rejects.toThrow('unsettled_remote_outcome');
+      expect(owner.summary().failures).toContain('invalid_response');
+      expect(values.size).toBe(0);
+    }
+  );
+
+  it.each([true, false])('accepts an explicit GET miss with auto-pipelining=%s',
+    /** Null is a definitive Redis result, unlike an absent acknowledgement. */
+    async (enableAutoPipelining) => {
+      const owner = scope();
+      await expect(client(owner, { enableAutoPipelining }).get('missing')).resolves.toBeNull();
+      await expect(owner.cleanup()).resolves.toMatchObject({ failures: [] });
+    }
+  );
+
+  /** NUL-key refusals remain errors in the test and in teardown, without provider details. */
+  it('fails cleanup after a definitive NUL-key refusal', async () => {
+    const owner = scope();
+    /** Reject the key before writing while retaining normal exact-key cleanup replies. */
+    intercept = async (batch) => response(batch.map(
+      /** Model only SET refusal so teardown can independently verify key absence. */
+      (command) => command[0] === 'set' ? { error: `Invalid key ${PRIVATE}` } : reply(command)
+    ));
+    await expect(client(owner).set('a\0b', 'value', { ex: 60 })).rejects.toThrow('command_failed');
+    await expect(owner.cleanup()).rejects.toThrow('command_failed');
+    expect(values.size).toBe(0);
+    expect(owner.summary().failures).toEqual(['command_failed']);
+  });
+
   /** Closing waits for the tracked HTTP promise before any exact-key deletion. */
   it('settles outstanding requests before cleanup and shares repeated cleanup calls', async () => {
     const owner = scope();
@@ -365,6 +406,67 @@ describe('shared Redis integration boundary', () => {
     expect(values.size).toBe(1);
   });
 
+  /** String overrides must keep offsets numeric so every recorded key is verified. */
+  it('normalizes string limits for cleanup batches', async () => {
+    const owner = scope({ limits: { batchCommands: '2' } });
+    const redis = client(owner);
+    for (let index = 0; index < 5; index++) await redis.set(`key-${index}`, 'value', { ex: 60 });
+    const timeout = jest.spyOn(AbortSignal, 'timeout');
+    await expect(owner.cleanup()).resolves.toMatchObject({ cleanupRequests: 6, failures: [] });
+    expect(values.size).toBe(0);
+    expect(wire.slice(5).map(
+      /** Check the observable batch sizes without depending on generated key prefixes. */
+      ({ body }) => body.length
+    )).toEqual([2, 2, 2, 2, 1, 1]);
+    expect(timeout.mock.calls).toEqual(Array(6).fill([SHARED_REDIS_LIMITS.requestTimeoutMs]));
+  });
+
+  it.each([1999, 2000, 2001])('checks the cleanup deadline after a final reply at %s',
+    /** Slow DEL leaves only 100 ms for EXISTS; a reply at the deadline is too late. */
+    async (finalTime) => {
+      const time = jest.spyOn(Date, 'now').mockReturnValue(1000);
+      const owner = scope({ limits: { cleanupDurationMs: 1000 } });
+      await client(owner).set('a', 'value', { ex: 60 });
+      const timeout = jest.spyOn(AbortSignal, 'timeout');
+      /** Move the clock as each reply arrives, including the final verification. */
+      intercept = async (batch) => {
+        time.mockReturnValue(batch[0][0] === 'del' ? 1900 : finalTime);
+        return response(batch.map(reply));
+      };
+      if (finalTime < 2000) {
+        await expect(owner.cleanup()).resolves.toMatchObject({ failures: [] });
+      } else {
+        await expect(owner.cleanup()).rejects.toThrow('cleanup_time_bound');
+      }
+      expect(timeout.mock.calls).toEqual([[1000], [100]]);
+      expect(owner.summary().cleanupRequests).toBe(2);
+      expect(values.size).toBe(0);
+    }
+  );
+
+  /** Cleanup aborts may still finish remotely and must never qualify teardown success. */
+  it('retains ambiguous remote outcomes when the cleanup budget aborts a request', async () => {
+    const time = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    const owner = scope({ limits: { cleanupDurationMs: 100 } });
+    await client(owner).set('a', 'value', { ex: 60 });
+    const controller = new AbortController();
+    const timeout = jest.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal);
+    /** Simulate a remote deletion whose reply is lost when its request signal aborts. */
+    intercept = async (batch) => {
+      batch.forEach(execute);
+      time.mockReturnValue(1100);
+      controller.abort(new Error(PRIVATE));
+      wire.at(-1).signal.throwIfAborted();
+    };
+    await expect(owner.cleanup()).rejects.toThrow('unsettled_remote_outcome');
+    expect(timeout).toHaveBeenCalledWith(100);
+    expect(owner.summary()).toMatchObject({
+      state: 'closed', cleanupRequests: 1,
+      failures: expect.arrayContaining(['cleanup_time_bound', 'cleanup_unverified']),
+    });
+    expect(values.size).toBe(0);
+  });
+
   it.each([{ requests: 1 }, { commands: 1 }, { keys: 1 }])('reserves cleanup after hitting %j',
     /** Exhaust normal-operation bounds without spending the cleanup reserve. */
     async (limits) => {
@@ -392,6 +494,32 @@ describe('shared Redis integration boundary', () => {
       await expect(owner.cleanup()).rejects.toThrow(code);
     }
   );
+
+  it.each(['x'.repeat(12000), '🔑'.repeat(3000)])('bounds large repeated keys before batch serialization (%#)',
+    /** Duplicate keys evade aggregate ownership growth but still consume request bytes. */
+    async (key) => {
+      const owner = scope();
+      const pipeline = client(owner).pipeline();
+      for (let index = 0; index < 6; index++) pipeline.get(key);
+      const stringify = jest.spyOn(JSON, 'stringify');
+      await expect(pipeline.exec()).rejects.toThrow('resource_bound');
+      expect(stringify.mock.calls.some(
+        /** The full nested batch must never be allocated just to reject its size. */
+        ([value]) => Array.isArray(value) && Array.isArray(value[0])
+      )).toBe(false);
+      expect(wire).toHaveLength(0);
+      expect(owner.summary().ownedKeys).toBe(0);
+      await expect(owner.cleanup()).rejects.toThrow('resource_bound');
+    }
+  );
+
+  /** JSON escaping may exceed the body budget even when raw UTF-8 bytes fit. */
+  it('keeps the exact encoded-body check for escaped key payloads', async () => {
+    const owner = scope();
+    await expect(client(owner).get('\0'.repeat(12000))).rejects.toThrow('resource_bound');
+    expect(wire).toHaveLength(0);
+    await expect(owner.cleanup()).rejects.toThrow('resource_bound');
+  });
 
   /** Automatic batching cannot exceed the reviewed per-request command ceiling. */
   it('refuses an oversized batch before dispatch', async () => {
@@ -426,15 +554,33 @@ describe('shared Redis integration boundary', () => {
     expect(values.size).toBe(0);
   });
 
-  /** A replacement client's target cannot silently escape the selected resource. */
-  it('requires a run identity and the selected target before dispatch', async () => {
-    const missing = scope({ runId: undefined });
-    await expect(client(missing).ping()).rejects.toThrow('missing_run_configuration');
+  /** Direct local runs receive independent UUID namespaces without changing runner IDs. */
+  it('generates unique local identities when the run ID is absent', async () => {
+    const first = scope({ runId: undefined });
+    const second = scope({ runId: undefined });
+    await client(first).set('a', 'one', { ex: 60 });
+    await client(second).set('a', 'two', { ex: 60 });
+    const keys = allCommands().map(
+      /** Observe the real outgoing keys to verify both local scope identities. */
+      (command) => command[1]
+    );
+    expect(keys[0]).toMatch(/^integration-test:[a-f0-9-]{36}:offline:/);
+    expect(keys[0].split(':')[1]).not.toBe(keys[1].split(':')[1]);
+    await first.cleanup();
+    expect(values.get(keys[1])).toBe('two');
+    await second.cleanup();
+    expect(values.size).toBe(0);
+  });
+
+  /** A supplied invalid identity or replacement target must still refuse dispatch. */
+  it('requires a valid run identity and the selected target before dispatch', async () => {
+    const invalid = scope({ runId: 'invalid:run' });
+    await expect(client(invalid).ping()).rejects.toThrow('missing_run_configuration');
     const owner = scope();
     await expect(client(owner, { url: 'https://different.example.invalid' }).ping())
       .rejects.toThrow('target_mismatch');
     expect(wire).toHaveLength(0);
     await expect(owner.cleanup()).rejects.toThrow('target_mismatch');
-    await expect(missing.cleanup()).rejects.toThrow('missing_run_configuration');
+    await expect(invalid.cleanup()).rejects.toThrow('missing_run_configuration');
   });
 });

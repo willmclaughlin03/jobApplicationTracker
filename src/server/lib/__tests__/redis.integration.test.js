@@ -376,13 +376,10 @@ describeIntegration('redis.js — integration (real Upstash)', () => {
                 'null-bytes',
                 'test:key\x00with\x00nulls'
             );
-            // Upstash REST API may reject or handle — should not crash
-            try {
-                await exerciseExpiringRedisTestKey(client, nullKey, 'value');
-            } catch (e) {
-                // Rejection is acceptable — crash is not
-                expect(e).toBeDefined();
-            }
+            // Refusals and ambiguous writes fail here, matching the suite's teardown.
+            await expect(
+                exerciseExpiringRedisTestKey(client, nullKey, 'value')
+            ).resolves.not.toThrow();
         });
 
         it('handles unicode keys', async () => {

@@ -36,18 +36,18 @@ function positiveInteger(value, ceiling) {
  * middleware is replaced; the real SDK, limiter algorithms and windows remain.
  * A wrapped constructor must be installed before application modules are loaded.
  * Limits may only be lowered (for offline boundary tests), never raised here.
- * @param {object} options runId, suite, selected url/token and optional lower limits
+ * @param {object} options optional runId (local UUID default), suite, selected url/token and lower limits
  * @returns {object} wrapRedis, cleanup and names/counts-only summary methods
  * Side effects: later SDK calls write exclusively namespaced keys; cleanup
  * attempts exact-key DEL/EXISTS. No command is sent by creating this scope.
  */
-function createSharedRedisIntegration({ runId, suite, url, token, limits = {} }) {
+function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token, limits = {} }) {
   const bounds = { ...SHARED_REDIS_LIMITS };
   for (const [name, value] of Object.entries(limits)) {
     if (!Object.hasOwn(bounds, name) || !positiveInteger(value, bounds[name])) {
       throw safeError('invalid_bounds');
     }
-    bounds[name] = value;
+    bounds[name] = Number(value);
   }
   const configured = typeof runId === 'string' && /^[a-zA-Z0-9_-]{1,96}$/.test(runId)
     && typeof suite === 'string' && /^[a-z-]{1,48}$/.test(suite)
@@ -128,7 +128,11 @@ function createSharedRedisIntegration({ runId, suite, url, token, limits = {} })
       /** Remove provider diagnostics before the SDK can embed them in exceptions. */
       (reply, index) => {
         if (!reply || typeof reply !== 'object') return refuse('invalid_response');
-        if (!reply.error) return { result: reply.result };
+        if (!reply.error) {
+          // The SDK's base64 decoder also maps a missing result to undefined.
+          if (!Object.hasOwn(reply, 'result') || reply.result === undefined) return refuse('invalid_response');
+          return { result: reply.result };
+        }
         if (batch[index][0] === 'evalsha' && /^NOSCRIPT(?:\s|$)/.test(String(reply.error))) {
           return { error: 'NOSCRIPT' };
         }
@@ -143,13 +147,14 @@ function createSharedRedisIntegration({ runId, suite, url, token, limits = {} })
    * Send one bounded SDK request, removing raw transport failures. An ambiguous
    * response is latched even after deletion: client settlement/EXISTS cannot
    * establish that a timed-out server command will never complete later.
+   * timeoutMs may be lowered to the remaining cleanup budget for teardown calls.
    */
-  async function dispatch(next, req, batch) {
+  async function dispatch(next, req, batch, timeoutMs = bounds.requestTimeoutMs) {
     try {
       return sanitizeResponse(await next({
         ...req,
         /** Use a fresh function-valued signal so the SDK throws on timeout. */
-        signal: () => AbortSignal.timeout(bounds.requestTimeoutMs),
+        signal: () => AbortSignal.timeout(timeoutMs),
       }), batch);
     } catch {
       failures.add('unsettled_remote_outcome');
@@ -168,9 +173,22 @@ function createSharedRedisIntegration({ runId, suite, url, token, limits = {} })
     const batch = batched ? req.body : [req.body];
     if (batch.length === 0 || batch.length > bounds.batchCommands) refuse('batch_bound');
     const staged = new Set();
+    let minimumBytes = batched ? batch.length + 1 : 0; // Batch brackets and commas.
     const rewritten = batch.map(
       /** Validate into a temporary set; a rejected batch never records or sends keys. */
-      (command) => rewrite(command, staged)
+      (command) => {
+        const copy = rewrite(command, staged);
+        minimumBytes += copy.length + 1; // Command brackets and commas.
+        for (const argument of copy) {
+          if (typeof argument === 'string') minimumBytes += Buffer.byteLength(argument) + 2;
+        }
+        // Reject large batches before allocating their JSON; escaping and non-string
+        // arguments can only increase this lower bound, checked exactly below.
+        if (minimumBytes > bounds.bodyBytes || bodyBytes + minimumBytes > bounds.totalBodyBytes) {
+          refuse('resource_bound');
+        }
+        return copy;
+      }
     );
     const body = batched ? rewritten : rewritten[0];
     const bytes = Buffer.byteLength(JSON.stringify(body));
@@ -236,14 +254,16 @@ function createSharedRedisIntegration({ runId, suite, url, token, limits = {} })
     for (let offset = 0; offset < keys.length; offset += bounds.batchCommands) {
       const chunk = keys.slice(offset, offset + bounds.batchCommands);
       for (const command of ['del', 'exists']) {
-        if (Date.now() >= deadline) { failures.add('cleanup_time_bound'); continue; }
         const batch = chunk.map(
           /** Use recorded physical keys directly; do not namespace them a second time. */
           (key) => [command, key]
         );
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) { failures.add('cleanup_time_bound'); continue; }
         try {
           cleanupRequests++;
-          const replies = await dispatch(cleanupTransport, { path: ['pipeline'], body: batch }, batch);
+          const replies = await dispatch(cleanupTransport, { path: ['pipeline'], body: batch }, batch,
+            Math.min(bounds.requestTimeoutMs, remainingMs));
           for (const reply of replies) {
             if (reply.error || (command === 'exists' ? reply.result !== 0 : ![0, 1].includes(reply.result))) {
               failures.add('cleanup_unverified');
@@ -252,6 +272,7 @@ function createSharedRedisIntegration({ runId, suite, url, token, limits = {} })
         } catch { failures.add('cleanup_unverified'); }
       }
     }
+    if (Date.now() >= deadline) failures.add('cleanup_time_bound');
     state = 'closed';
     if (failures.size > 0) throw safeError([...failures].join(', '));
     return summary();
