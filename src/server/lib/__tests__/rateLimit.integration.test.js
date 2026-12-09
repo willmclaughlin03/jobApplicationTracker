@@ -16,8 +16,8 @@
  * - Uses real Supabase test user ID as the rate limit identifier, matching
  *   production format `user:{uuid}`. A unique suffix per test run prevents
  *   counter collision: `user:{uuid}:test-{timestamp}-{random}`.
- * - Upstash @upstash/ratelimit keys auto-expire after their window duration
- *   (1h/24h), so leftover test keys self-clean.
+ * - A suite-wide SDK boundary namespaces every key, retains existing window
+ *   expiry and deletes/verifies exact recorded keys before completing teardown.
  * - Tests run --runInBand to prevent parallel counter corruption.
  *
  * Test coverage:
@@ -32,6 +32,19 @@
  */
 
 const { createClient } = require('@supabase/supabase-js');
+const { createSharedRedisIntegration } = require('../../../testSupport/sharedRedisIntegration.js');
+const mockSharedRedis = createSharedRedisIntegration({
+    runId: process.env.INTEGRATION_TEST_RUN_ID,
+    suite: 'rate-limit',
+    url: process.env.UPSTASH_REDIS_REST_URL,
+    token: process.env.UPSTASH_REDIS_REST_TOKEN,
+});
+
+/** Keep the real SDK and attach the suite owner to every client, including resets. */
+jest.mock('@upstash/redis', () => {
+    const actual = jest.requireActual('@upstash/redis');
+    return { ...actual, Redis: mockSharedRedis.wrapRedis(actual.Redis) };
+});
 const {
     SUPABASE_TEST_PROJECT_REF_ENV_NAME,
     TEST_SUPABASE_ENV_NAMES,
@@ -99,7 +112,13 @@ describeIntegration('rateLimit.js — integration (real Upstash)', () => {
         redis.resetRedisClient();
     });
 
+    /** Attempt both Redis and Auth cleanup even if either provider reports failure. */
     afterAll(async () => {
+        const steps = [{
+            label: 'rate-limit owned Redis keys',
+            /** Close dispatch and delete/verify the suite's recorded keys. */
+            cleanup: () => mockSharedRedis.cleanup(),
+        }];
         if (
             !SKIP_INTEGRATION &&
             testUserId &&
@@ -109,14 +128,14 @@ describeIntegration('rateLimit.js — integration (real Upstash)', () => {
                 TEST_URL,
                 TEST_SERVICE_KEY
             );
-            await runIntegrationCleanup([
-                {
-                    label: 'rate-limit auth user',
-                    cleanup: () => supabase.auth.admin.deleteUser(testUserId),
-                },
-            ]);
+            steps.push({
+                label: 'rate-limit auth user',
+                /** Delete only the disposable user created in this suite. */
+                cleanup: () => supabase.auth.admin.deleteUser(testUserId),
+            });
         }
-    });
+        await runIntegrationCleanup(steps);
+    }, 45000);
 
     /**
      * Builds a production-shaped identifier with a test-unique suffix

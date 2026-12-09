@@ -20,6 +20,19 @@
  */
 
 const { randomUUID } = require('node:crypto');
+const { createSharedRedisIntegration } = require('../../../testSupport/sharedRedisIntegration.js');
+const mockSharedRedis = createSharedRedisIntegration({
+    runId: process.env.INTEGRATION_TEST_RUN_ID,
+    suite: 'redis',
+    url: process.env.UPSTASH_REDIS_REST_URL,
+    token: process.env.UPSTASH_REDIS_REST_TOKEN,
+});
+
+/** Keep the real SDK and attach the suite owner to every client, including resets. */
+jest.mock('@upstash/redis', () => {
+    const actual = jest.requireActual('@upstash/redis');
+    return { ...actual, Redis: mockSharedRedis.wrapRedis(actual.Redis) };
+});
 const {
     buildRedisTestKey,
     exerciseExpiringRedisTestKey,
@@ -46,6 +59,9 @@ const redisTestRunId = process.env.INTEGRATION_TEST_RUN_ID
 
 describeIntegration('redis.js — integration (real Upstash)', () => {
     let redis;
+
+    /** Close the suite owner and verify only its exact recorded Redis keys. */
+    afterAll(async () => { await mockSharedRedis.cleanup(); }, 45000);
 
     beforeEach(() => {
         // Fresh module per test to reset singleton state
