@@ -277,6 +277,48 @@ describe('shared Redis integration boundary', () => {
     await expect(owner.cleanup()).rejects.toThrow('unsupported_command');
   });
 
+  it.each(['pipeline', 'multi'])('fails cleanup after a caught empty %s rejection',
+    /** Empty batches reject inside the SDK before middleware can latch a failure. */
+    async (method) => {
+      const owner = scope();
+      await expect(client(owner)[method]().exec()).rejects.toThrow('Pipeline is empty');
+      expect(wire).toHaveLength(0);
+      expect(owner.summary().failures).toEqual(['submission_failed']);
+      await expect(owner.cleanup()).rejects.toThrow('submission_failed');
+    }
+  );
+
+  it.each([new Error(PRIVATE), new Error(`NOSCRIPT ${PRIVATE}`), PRIVATE, null])(
+    'records only a static failure after Script.exec initialization rejects (%#)',
+    /** SDK failures before dispatch must survive caller catches without retaining raw details. */
+    async (error) => {
+      const owner = scope();
+      const script = client(owner).createScript('return 1');
+      await script.init(script.script);
+      script.init = jest.fn().mockRejectedValue(error);
+      await expect(script.exec([], [])).rejects.toBe(error);
+      expect(wire).toHaveLength(0);
+      expect(owner.summary().failures).toEqual(['submission_failed']);
+      await expect(owner.cleanup()).rejects.toThrow('Shared Redis integration: submission_failed');
+      expect(JSON.stringify(owner.summary())).not.toContain(PRIVATE);
+    }
+  );
+
+  it.each(['direct', 'autoPipeline', 'pipeline', 'multi'])('permits sanitized NOSCRIPT from %s',
+    /** Real SDK error wrappers for the reviewed script-cache miss must remain exempt. */
+    async (method) => {
+      const owner = scope();
+      const redis = client(owner, { enableAutoPipelining: false });
+      const args = [SHA, ['rl:free:auth:hourly:key', ''], [15, 3600000, 1]];
+      const submission = method === 'direct' ? redis.evalsha(...args)
+        : method === 'autoPipeline' ? redis.autoPipeline().evalsha(...args)
+          : redis[method]().evalsha(...args).exec();
+      await expect(submission).rejects.toThrow('NOSCRIPT');
+      await expect(owner.cleanup()).resolves.toMatchObject({ failures: [] });
+      expect(values.size).toBe(0);
+    }
+  );
+
   /** Accepted writes with lost replies still have recorded ownership and no retry. */
   it('cleans ambiguous writes but reports remote settlement as unqualified', async () => {
     const owner = scope();
@@ -376,7 +418,7 @@ describe('shared Redis integration boundary', () => {
     await expect(client(owner).set('a\0b', 'value', { ex: 60 })).rejects.toThrow('command_failed');
     await expect(owner.cleanup()).rejects.toThrow('command_failed');
     expect(values.size).toBe(0);
-    expect(owner.summary().failures).toEqual(['command_failed']);
+    expect(owner.summary().failures).toEqual(['command_failed', 'submission_failed']);
   });
 
   /** Premature cleanup still waits for transport before deleting, but fails the contract. */
