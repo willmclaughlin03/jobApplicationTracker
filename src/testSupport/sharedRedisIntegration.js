@@ -231,7 +231,7 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
         /** Record settlement without replacing command execution or its returned promise. */
         return (...args) => {
           const result = value.apply(target, args);
-          if (['pipeline', 'multi', 'autoPipeline'].includes(property)) return trackSubmissions(result);
+          if (['pipeline', 'multi', 'autoPipeline', 'createScript'].includes(property)) return trackSubmissions(result);
           if (result === target) return receiver;
           if (result && typeof result.then === 'function') {
             const operation = Promise.resolve(result);

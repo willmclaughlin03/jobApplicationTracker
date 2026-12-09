@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-09` - `Shared Redis script submission tracking`: Wrap createScript results so Script.exec promises participate in settlement before cleanup, preserving pipeline, multi and autoPipeline tracking. Add delayed-initialization regressions with auto-pipelining enabled and disabled. All 64 helper tests, targeted ESLint and whitespace checks pass; CodeRabbit CLI is unavailable.
+
 - `2026-12-09` - `Shared Redis promotion review follow-ups`: Validate response envelopes by request type and require OK for unconditional SET, enforce settled SDK submissions before teardown, and use monotonic clocks for operation and cleanup budgets. Add same-run/suite owner isolation coverage and document the cleanup reserve's actual JSON-encoded byte ceiling. All 105 focused offline tests, targeted ESLint, and whitespace checks pass; live Redis credentials and CodeRabbit CLI are unavailable.
 
 - `2026-12-09` - `Shared Redis review follow-ups`: Generate unique local run IDs when absent while preserving trusted-runner IDs, normalize numeric limit overrides, reject missing reply results while accepting explicit null, and reject oversized batches before full serialization. Cap cleanup requests by the remaining deadline, reject late completion, and align NUL-key assertions with fail-closed teardown. All 85 focused offline tests, targeted ESLint, and whitespace checks pass; live Redis credentials and CodeRabbit CLI are unavailable.

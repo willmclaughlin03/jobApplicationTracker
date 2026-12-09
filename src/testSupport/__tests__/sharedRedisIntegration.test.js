@@ -427,6 +427,35 @@ describe('shared Redis integration boundary', () => {
     }
   );
 
+  it.each([false, true])('waits for pending Script.exec() with auto-pipelining=%s',
+    /** Script initialization can defer dispatch beyond cleanup unless exec is tracked. */
+    async (enableAutoPipelining) => {
+      const owner = scope();
+      const script = client(owner, { enableAutoPipelining }).createScript('return 1');
+      await script.init(script.script);
+      let release;
+      const initialized = new Promise(
+        /** Hold SDK initialization so cleanup must wait for the public exec promise. */
+        (resolve) => { release = resolve; }
+      );
+      script.init = jest.fn().mockReturnValue(initialized);
+      const execution = expect(script.exec([], [])).rejects.toThrow('scope_closed');
+      const cleanup = owner.cleanup();
+      try {
+        await Promise.resolve();
+        expect(owner.summary().state).toBe('closing');
+        expect(wire).toHaveLength(0);
+      } finally {
+        release();
+        await execution;
+        await expect(cleanup).rejects.toThrow('unawaited_submission');
+      }
+      expect(owner.summary().state).toBe('closed');
+      expect(wire).toHaveLength(0);
+      expect(values.size).toBe(0);
+    }
+  );
+
   /** Even a failed DEL must not skip other owned deletions or verification. */
   it('attempts every owned cleanup command and fails if keys remain', async () => {
     const owner = scope();
