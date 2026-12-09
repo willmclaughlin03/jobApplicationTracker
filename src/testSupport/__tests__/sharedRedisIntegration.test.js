@@ -1,6 +1,8 @@
 const { Redis } = require('@upstash/redis');
 const { Ratelimit } = require('@upstash/ratelimit');
+const { performance } = require('node:perf_hooks');
 const { createSharedRedisIntegration, SHARED_REDIS_LIMITS } = require('../sharedRedisIntegration.js');
+const { exerciseExpiringRedisTestKey } = require('../redisTestKey.js');
 
 const TARGET = { url: 'https://redis.example.invalid', token: 'offline-placeholder' };
 const PRIVATE = 'private-provider-detail';
@@ -115,6 +117,23 @@ describe('shared Redis integration boundary', () => {
     expect(values.get(sent[1][1])).toBe('two');
     await second.cleanup();
     expect([...values]).toEqual([[key, 'application-state']]);
+  });
+
+  /** Reusing runner and suite IDs must still give each owner independent cleanup. */
+  it('isolates owners with the same explicit run ID and suite', async () => {
+    const first = scope();
+    const second = scope();
+    const firstRedis = client(first);
+    const secondRedis = client(second);
+    try {
+      await firstRedis.set('same-key', 'one', { ex: 60 });
+      await secondRedis.set('same-key', 'two', { ex: 60 });
+      await first.cleanup();
+      await expect(secondRedis.get('same-key')).resolves.toBe('two');
+    } finally {
+      await Promise.all([first.cleanup(), second.cleanup()]);
+    }
+    expect(values.size).toBe(0);
   });
 
   /** Actual Lua serialization must preserve the empty key, limits and window lengths. */
@@ -308,6 +327,44 @@ describe('shared Redis integration boundary', () => {
     }
   );
 
+  it.each(['direct', 'pipeline', 'multi'])('rejects the wrong response envelope for %s',
+    /** A one-command batch is still an array; direct replies must be objects. */
+    async (method) => {
+      const owner = scope();
+      const redis = client(owner, { enableAutoPipelining: false });
+      /** Execute the write, then swap the envelope while keeping a valid result. */
+      intercept = async (batch) => {
+        const replies = batch.map(reply);
+        return response(method === 'direct' ? replies : replies[0]);
+      };
+      const write = method === 'direct' ? redis.set('a', 'value', { ex: 60 })
+        : redis[method]().set('a', 'value', { ex: 60 }).exec();
+      await expect(write).rejects.toThrow('request_failed');
+      intercept = undefined;
+      await expect(owner.cleanup()).rejects.toThrow('invalid_response');
+      expect(owner.summary().failures).toContain('unsettled_remote_outcome');
+      expect(values.size).toBe(0);
+    }
+  );
+
+  it.each([null, false, 0, 'unexpected'])('rejects an unconditional SET result of %j',
+    /** The expiring-key exercise must not treat a malformed write result as success. */
+    async (result) => {
+      const owner = scope();
+      /** Retain the possible write so teardown must still delete the recorded key. */
+      intercept = async (batch) => {
+        batch.forEach(execute);
+        return response([{ result: encode(result) }]);
+      };
+      await expect(exerciseExpiringRedisTestKey(client(owner), 'a', 'value'))
+        .rejects.toThrow('request_failed');
+      intercept = undefined;
+      await expect(owner.cleanup()).rejects.toThrow('invalid_response');
+      expect(owner.summary().failures).toContain('unsettled_remote_outcome');
+      expect(values.size).toBe(0);
+    }
+  );
+
   /** NUL-key refusals remain errors in the test and in teardown, without provider details. */
   it('fails cleanup after a definitive NUL-key refusal', async () => {
     const owner = scope();
@@ -322,8 +379,8 @@ describe('shared Redis integration boundary', () => {
     expect(owner.summary().failures).toEqual(['command_failed']);
   });
 
-  /** Closing waits for the tracked HTTP promise before any exact-key deletion. */
-  it('settles outstanding requests before cleanup and shares repeated cleanup calls', async () => {
+  /** Premature cleanup still waits for transport before deleting, but fails the contract. */
+  it('fails premature cleanup while settling requests and sharing cleanup calls', async () => {
     const owner = scope();
     let release;
     let entered;
@@ -347,12 +404,57 @@ describe('shared Redis integration boundary', () => {
     expect(wire).toHaveLength(1);
     release();
     await write;
-    await cleanup;
+    await expect(cleanup).rejects.toThrow('unawaited_submission');
     expect(allCommands().map(
       /** Check the observable command order, independent of private physical keys. */
       ([command]) => command
     )).toEqual(['set', 'del', 'exists']);
   });
+
+  it.each([false, true])('fails cleanup before queued SET transport, explicit autoPipeline=%s',
+    /** SDK submission precedes deferred middleware, including on derived auto-pipeline clients. */
+    async (explicitAutoPipeline) => {
+      const owner = scope();
+      const redis = client(owner);
+      const write = (explicitAutoPipeline ? redis.autoPipeline() : redis).set('a', 'value', { ex: 60 });
+      expect(wire).toHaveLength(0);
+      const rejectedWrite = expect(write).rejects.toThrow('scope_closed');
+      await expect(owner.cleanup()).rejects.toThrow('unawaited_submission');
+      await rejectedWrite;
+      expect(wire).toHaveLength(0);
+      expect(values.size).toBe(0);
+      expect(owner.summary().state).toBe('closed');
+    }
+  );
+
+  it.each([false, true])('waits for pending Script.exec() with auto-pipelining=%s',
+    /** Script initialization can defer dispatch beyond cleanup unless exec is tracked. */
+    async (enableAutoPipelining) => {
+      const owner = scope();
+      const script = client(owner, { enableAutoPipelining }).createScript('return 1');
+      await script.init(script.script);
+      let release;
+      const initialized = new Promise(
+        /** Hold SDK initialization so cleanup must wait for the public exec promise. */
+        (resolve) => { release = resolve; }
+      );
+      script.init = jest.fn().mockReturnValue(initialized);
+      const execution = expect(script.exec([], [])).rejects.toThrow('scope_closed');
+      const cleanup = owner.cleanup();
+      try {
+        await Promise.resolve();
+        expect(owner.summary().state).toBe('closing');
+        expect(wire).toHaveLength(0);
+      } finally {
+        release();
+        await execution;
+        await expect(cleanup).rejects.toThrow('unawaited_submission');
+      }
+      expect(owner.summary().state).toBe('closed');
+      expect(wire).toHaveLength(0);
+      expect(values.size).toBe(0);
+    }
+  );
 
   /** Even a failed DEL must not skip other owned deletions or verification. */
   it('attempts every owned cleanup command and fails if keys remain', async () => {
@@ -421,10 +523,26 @@ describe('shared Redis integration boundary', () => {
     expect(timeout.mock.calls).toEqual(Array(6).fill([SHARED_REDIS_LIMITS.requestTimeoutMs]));
   });
 
+  /** Raw owned-key bytes may expand sixfold in JSON; cleanup has a separate reserve. */
+  it('keeps escaped cleanup batches within the documented encoded reserve', async () => {
+    const owner = scope();
+    const redis = client(owner);
+    for (let index = 0; index < 4; index++) await redis.set(`${index}${'\0'.repeat(8000)}`, 'v', { ex: 60 });
+    await expect(owner.cleanup()).resolves.toMatchObject({ cleanupRequests: 2, failures: [] });
+    for (const { body } of wire.slice(4)) {
+      const bytes = Buffer.byteLength(JSON.stringify(body));
+      expect(bytes).toBeGreaterThan(SHARED_REDIS_LIMITS.ownedKeyBytes);
+      expect(bytes).toBeLessThanOrEqual(6 * SHARED_REDIS_LIMITS.ownedKeyBytes
+        + 14 * SHARED_REDIS_LIMITS.batchCommands + 1);
+      expect(body.length).toBeLessThanOrEqual(SHARED_REDIS_LIMITS.batchCommands);
+    }
+    expect(values.size).toBe(0);
+  });
+
   it.each([1999, 2000, 2001])('checks the cleanup deadline after a final reply at %s',
     /** Slow DEL leaves only 100 ms for EXISTS; a reply at the deadline is too late. */
     async (finalTime) => {
-      const time = jest.spyOn(Date, 'now').mockReturnValue(1000);
+      const time = jest.spyOn(performance, 'now').mockReturnValue(1000);
       const owner = scope({ limits: { cleanupDurationMs: 1000 } });
       await client(owner).set('a', 'value', { ex: 60 });
       const timeout = jest.spyOn(AbortSignal, 'timeout');
@@ -446,7 +564,7 @@ describe('shared Redis integration boundary', () => {
 
   /** Cleanup aborts may still finish remotely and must never qualify teardown success. */
   it('retains ambiguous remote outcomes when the cleanup budget aborts a request', async () => {
-    const time = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    const time = jest.spyOn(performance, 'now').mockReturnValue(1000);
     const owner = scope({ limits: { cleanupDurationMs: 100 } });
     await client(owner).set('a', 'value', { ex: 60 });
     const controller = new AbortController();
@@ -464,6 +582,25 @@ describe('shared Redis integration boundary', () => {
       state: 'closed', cleanupRequests: 1,
       failures: expect.arrayContaining(['cleanup_time_bound', 'cleanup_unverified']),
     });
+    expect(values.size).toBe(0);
+  });
+
+  /** Wall-clock jumps cannot extend cleanup, and fractional budgets round down. */
+  it('uses monotonic cleanup time despite wall-clock changes', async () => {
+    const time = jest.spyOn(performance, 'now').mockReturnValue(1000);
+    const wall = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    const owner = scope({ limits: { cleanupDurationMs: 1000 } });
+    await client(owner).set('a', 'value', { ex: 60 });
+    const timeout = jest.spyOn(AbortSignal, 'timeout');
+    /** Jump wall time in both directions while monotonic time reaches the deadline. */
+    intercept = async (batch) => {
+      const deleting = batch[0][0] === 'del';
+      wall.mockReturnValue(deleting ? -1000000 : 1000000);
+      time.mockReturnValue(deleting ? 1900.5 : 2000);
+      return response(batch.map(reply));
+    };
+    await expect(owner.cleanup()).rejects.toThrow('cleanup_time_bound');
+    expect(timeout.mock.calls).toEqual([[1000], [99]]);
     expect(values.size).toBe(0);
   });
 
@@ -544,8 +681,12 @@ describe('shared Redis integration boundary', () => {
       .toThrow('invalid_bounds');
     const owner = scope();
     const redis = client(owner);
-    const time = jest.spyOn(Date, 'now').mockReturnValue(1000);
+    const time = jest.spyOn(performance, 'now').mockReturnValue(1000);
+    const wall = jest.spyOn(Date, 'now').mockReturnValue(1000);
     await redis.set('a', 'one', { ex: 60 });
+    wall.mockReturnValue(1000 + SHARED_REDIS_LIMITS.durationMs * 2);
+    await expect(redis.get('a')).resolves.toBe('one');
+    wall.mockReturnValue(-1000);
     time.mockReturnValue(1000 + SHARED_REDIS_LIMITS.durationMs);
     await expect(redis.get('a')).rejects.toThrow('time_bound');
     await expect(redis.set('b', 'x'.repeat(SHARED_REDIS_LIMITS.valueBytes + 1), { ex: 60 }))
