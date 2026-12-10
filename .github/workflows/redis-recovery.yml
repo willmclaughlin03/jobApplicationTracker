@@ -1,0 +1,138 @@
+name: Shared Redis Recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      original_run_id:
+        description: Original Trusted Integration run ID
+        required: true
+        type: string
+      original_attempt:
+        description: Original Trusted Integration run attempt
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  guard-staging-ref:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require the exact staging branch ref
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" != "refs/heads/staging" ]]; then
+            echo "::error::Shared Redis recovery requires the exact staging branch ref."
+            exit 1
+          fi
+
+  recovery:
+    name: recovery
+    needs: guard-staging-ref
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    environment:
+      name: integration-test
+      deployment: false
+    concurrency:
+      group: integration-test-infrastructure
+      cancel-in-progress: false
+    steps:
+      - name: Check out the approved recovery source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Inspect the exact stopped writer attempt
+        id: inspect
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHARED_REDIS_RECOVERY_POLICY: ${{ secrets.SHARED_REDIS_RECOVERY_POLICY }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          ORIGINAL_RUN_ID: ${{ inputs.original_run_id }}
+          ORIGINAL_RUN_ATTEMPT: ${{ inputs.original_attempt }}
+        run: node scripts/run-shared-redis-recovery.js inspect
+
+      - name: Download the attributed start receipt
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        timeout-minutes: 1
+        with:
+          github-token: ${{ github.token }}
+          repository: willmclaughlin03/jobApplicationTracker
+          run-id: ${{ inputs.original_run_id }}
+          artifact-ids: ${{ steps.inspect.outputs.start-id }}
+          path: .tmp/shared-redis-recovery/writer-start
+
+      - name: Download the attributed stop receipt
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        timeout-minutes: 1
+        with:
+          github-token: ${{ github.token }}
+          repository: willmclaughlin03/jobApplicationTracker
+          run-id: ${{ inputs.original_run_id }}
+          artifact-ids: ${{ steps.inspect.outputs.stop-id }}
+          path: .tmp/shared-redis-recovery/writer-stop
+
+      - name: Prepare the one-attempt recovery claim
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHARED_REDIS_RECOVERY_POLICY: ${{ secrets.SHARED_REDIS_RECOVERY_POLICY }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          ORIGINAL_RUN_ID: ${{ inputs.original_run_id }}
+          ORIGINAL_RUN_ATTEMPT: ${{ inputs.original_attempt }}
+        run: node scripts/run-shared-redis-recovery.js prepare-recovery
+
+      - name: Persist the consumed attempt before Redis I/O
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 1
+        with:
+          name: shared-redis-recovery-v1-${{ inputs.original_run_id }}-${{ inputs.original_attempt }}
+          path: .tmp/shared-redis-recovery/claim.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: false
+          include-hidden-files: true
+
+      - name: Recover only the reserved Redis namespaces
+        id: recover
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHARED_REDIS_RECOVERY_POLICY: ${{ secrets.SHARED_REDIS_RECOVERY_POLICY }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+          ORIGINAL_RUN_ID: ${{ inputs.original_run_id }}
+          ORIGINAL_RUN_ATTEMPT: ${{ inputs.original_attempt }}
+        run: node scripts/run-shared-redis-recovery.js recover
+
+      - name: Retain namespace-only cleanup evidence
+        if: ${{ always() && steps.recover.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 1
+        with:
+          name: shared-redis-recovery-result-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .tmp/shared-redis-recovery/result.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: false
+          include-hidden-files: true
