@@ -1,8 +1,12 @@
 const { Redis } = require('@upstash/redis');
 const { Ratelimit } = require('@upstash/ratelimit');
 const { performance } = require('node:perf_hooks');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const { runInNewContext } = require('node:vm');
 const { createSharedRedisIntegration, SHARED_REDIS_LIMITS } = require('../sharedRedisIntegration.js');
 const { exerciseExpiringRedisTestKey } = require('../redisTestKey.js');
+const { createSharedRedisRecovery } = require('../sharedRedisRecovery.js');
 
 const TARGET = { url: 'https://redis.example.invalid', token: 'offline-placeholder' };
 const PRIVATE = 'private-provider-detail';
@@ -13,6 +17,7 @@ let values;
 let windows;
 let scriptLoaded;
 let intercept;
+let trustedSequence = 0;
 
 /** Encode results as the actual SDK's default Upstash base64 response format. */
 function encode(value) {
@@ -55,7 +60,14 @@ function reply(command) {
 
 /** Build a distinct suite owner using only synthetic configuration and lower bounds. */
 function scope(overrides = {}) {
-  return createSharedRedisIntegration({ runId: 'github-123-1', suite: 'offline', ...TARGET, ...overrides });
+  return createSharedRedisIntegration({ runId: 'offline-123-1', suite: 'offline', ...TARGET, ...overrides });
+}
+
+/** Give each trusted test its own attempt; real duplicate owners must remain refused. */
+function trustedScope(overrides = {}) {
+  trustedSequence++;
+  const runId = `github-9${trustedSequence}-1`;
+  return { runId, owner: scope({ runId, suite: 'redis', ...overrides }) };
 }
 
 /** Construct the real SDK with the same default auto-pipeline behavior as the app. */
@@ -104,13 +116,13 @@ describe('shared Redis integration boundary', () => {
   /** Same fixed source on two owners must leave an application-shaped key untouched. */
   it('isolates distinct runs and preserves opaque key payloads', async () => {
     const first = scope();
-    const second = scope({ runId: 'github-124-1' });
+    const second = scope({ runId: 'offline-124-1' });
     const key = 'rl:free:read:hourly:source:fixed\0Unicode-🔑';
     values.set(key, 'application-state');
     await client(first).set(key, 'one', { ex: 60 });
     await client(second).set(key, 'two', { ex: 60 });
     const sent = allCommands();
-    expect(sent[0][1]).toMatch(/^integration-test:github-123-1:offline:/);
+    expect(sent[0][1]).toMatch(/^integration-test:offline-123-1:offline:/);
     expect(sent[0][1].endsWith(key)).toBe(true);
     expect(sent[1][1]).not.toBe(sent[0][1]);
     await first.cleanup();
@@ -137,9 +149,11 @@ describe('shared Redis integration boundary', () => {
   });
 
   /** Actual Lua serialization must preserve the empty key, limits and window lengths. */
-  it('preserves real fixed-window counting, rejection, fallback and rollover', async () => {
+  it.each([false, true])('preserves fixed-window behavior with trusted slots=%s',
+    /** Run the real Lua serializer and limiter on both physical-key representations. */
+    async (trusted) => {
     const time = jest.spyOn(Date, 'now').mockReturnValue(3599000);
-    const owner = scope();
+    const owner = trusted ? trustedScope().owner : scope();
     const redis = client(owner);
     const limiter = new Ratelimit({ redis, prefix: 'rl:free:auth:hourly',
       limiter: Ratelimit.fixedWindow(15, '1 h'), ephemeralCache: false, timeout: 0 });
@@ -159,9 +173,170 @@ describe('shared Redis integration boundary', () => {
     expect(values.size).toBe(0);
   });
 
+  /** Logical equality survives client/module resets without exposing original key bytes. */
+  it('retains trusted slot mappings across batches and module resets', async () => {
+    const { owner } = trustedScope();
+    const redis = client(owner);
+    const logicalKey = 'private-logical-key\0🔑';
+    await redis.multi().set(logicalKey, 'one', { ex: 60 }).get(logicalKey).exec();
+    const firstKey = allCommands()[0][1];
+    expect(allCommands()[1][1]).toBe(firstKey);
+    expect(firstKey).not.toContain(logicalKey);
+    expect(firstKey).toMatch(/:redis:0$/);
+    jest.resetModules();
+    const fresh = client(owner, {}, jest.requireActual('@upstash/redis').Redis);
+    expect(await fresh.get(logicalKey)).toBe('one');
+    await fresh.set('other', 'two', { ex: 60 });
+    expect(allCommands().at(-1)[1]).toMatch(/:redis:1$/);
+    await owner.cleanup();
+    expect(values.size).toBe(0);
+  });
+
+  it.each([false, true])('reports original-key byte coverage with trusted slots=%s',
+    /** Compare actual SDK wire keys for NUL, Unicode and malicious-looking payloads. */
+    async (trusted) => {
+      const owner = trusted ? trustedScope().owner : scope();
+      const redis = client(owner);
+      const keys = ['key\0with\0nulls', 'unicode-\u30ad\u30fc-\ud83d\udd11', "key:'; DROP TABLE users; --"];
+      for (const key of keys) await redis.set(key, 'value', { ex: 60 });
+      const sent = allCommands();
+      expect(owner.summary().originalKeyBytes).toBe(trusted ? 'not_covered' : 'preserved');
+      for (const [index, key] of keys.entries()) {
+        if (trusted) expect(sent[index][1]).toMatch(new RegExp(`:redis:${index}$`));
+        else expect(sent[index][1].endsWith(key)).toBe(true);
+      }
+      await owner.cleanup();
+      expect(values.size).toBe(0);
+    }
+  );
+
+  it.each([false, true])('registers provider byte tests as skipped only with trusted slots=%s',
+    /** Inspect the real suite registration offline without executing any provider test body. */
+    (trusted) => {
+      const owner = trusted ? trustedScope().owner : scope();
+      const registered = [];
+      let skipped = false;
+      /** Register nested suite declarations, retaining their current skip status. */
+      function registerGroup(_name, register) { register(); }
+      /** Model Jest's skipped groups so assertions cover actual test reporting. */
+      registerGroup.skip = (_name, register) => {
+        const previous = skipped;
+        skipped = true;
+        try { register(); } finally { skipped = previous; }
+      };
+      const source = readFileSync(path.resolve(__dirname, '../../server/lib/__tests__/redis.integration.test.js'), 'utf8');
+      runInNewContext(source, {
+        /** Supply only suite registration dependencies; no application module is loaded. */
+        require(name) {
+          if (name === 'node:crypto') return require(name);
+          if (name.endsWith('/sharedRedisIntegration.js')) {
+            return {
+              /** Return the synthetic owner whose physical-key mode is under test. */
+              createSharedRedisIntegration() { return owner; },
+            };
+          }
+          if (name.endsWith('/redisTestKey.js')) return {};
+          throw new Error('Unexpected suite registration dependency');
+        },
+        process: { env: { UPSTASH_REDIS_REST_URL: TARGET.url, UPSTASH_REDIS_REST_TOKEN: TARGET.token } },
+        jest: { mock: jest.fn() }, describe: registerGroup,
+        /** Record declarations only, keeping provider work entirely unexecuted. */
+        it(name) { registered.push({ name, skipped }); },
+        beforeEach: jest.fn(), afterEach: jest.fn(), afterAll: jest.fn(),
+      });
+      const names = ['handles SQL-injection-style keys without crashing',
+        'handles keys with null bytes', 'handles unicode keys'];
+      expect(registered.filter(
+        /** Select exactly the three cases that claim provider handling of original bytes. */
+        ({ name }) => names.includes(name)
+      )).toEqual(names.map(
+        /** Trusted runs must report each case as skipped, while local opaque mode keeps it active. */
+        (name) => ({ name, skipped: trusted })
+      ));
+      expect(wire).toHaveLength(0);
+    }
+  );
+
+  /** A second trusted owner cannot recycle live or previously cleaned slots. */
+  it('refuses duplicate trusted ownership even after module reset and cleanup', async () => {
+    const { runId, owner } = trustedScope();
+    await client(owner).set('a', 'value', { ex: 60 });
+    jest.resetModules();
+    const fresh = require('../sharedRedisIntegration.js');
+    expect(() => fresh.createSharedRedisIntegration({ runId, suite: 'redis', ...TARGET }))
+      .toThrow('duplicate_owner');
+    await owner.cleanup();
+    expect(() => scope({ runId, suite: 'redis' })).toThrow('duplicate_owner');
+    expect(values.size).toBe(0);
+  });
+
+  /** The finite recovery plan must never overlook keys beyond its last reserved slot. */
+  it('refuses trusted slot exhaustion before dispatch and cleans all accepted slots', async () => {
+    const { owner } = trustedScope();
+    const redis = client(owner);
+    for (let index = 0; index < SHARED_REDIS_LIMITS.keys; index++) {
+      await redis.set(`logical-${index}`, 'value', { ex: 60 });
+    }
+    const requests = wire.length;
+    await expect(redis.set('overflow', 'value', { ex: 60 })).rejects.toThrow('resource_bound');
+    expect(wire).toHaveLength(requests);
+    await expect(owner.cleanup()).rejects.toThrow('resource_bound');
+    expect(owner.summary().cleanupRequests).toBe(8);
+    expect(values.size).toBe(0);
+  });
+
+  /** Slot replacement must not weaken the memory bounds on original logical keys. */
+  it('bounds trusted logical key bytes and commits no slots from refused batches', async () => {
+    const { owner } = trustedScope({ limits: { ownedKeyBytes: 100 } });
+    const redis = client(owner);
+    await expect(redis.pipeline().get('a'.repeat(60)).get('b'.repeat(60)).exec())
+      .rejects.toThrow('resource_bound');
+    expect(wire).toHaveLength(0);
+    expect(owner.summary().ownedKeys).toBe(0);
+    await redis.set('ok', 'value', { ex: 60 });
+    expect(allCommands()[0][1]).toMatch(/:redis:0$/);
+    await expect(owner.cleanup()).rejects.toThrow('resource_bound');
+    expect(values.size).toBe(0);
+  });
+
+  /** A possibly completed write remains failed through both original and independent cleanup. */
+  it('retains ambiguous trusted writes while independent recovery removes their slots', async () => {
+    const { runId, owner } = trustedScope();
+    /** Acknowledge nothing after the mock server applies the SET. */
+    intercept = async (batch) => { batch.forEach(execute); throw new Error(PRIVATE); };
+    await expect(client(owner).set('logical-private', 'value', { ex: 60 }))
+      .rejects.toThrow('request_failed');
+    intercept = undefined;
+    const recovery = createSharedRedisRecovery({ runId, suite: 'redis', ...TARGET,
+      writerStopped: true, remoteOutcome: 'ambiguous', transport: { ...TARGET,
+        /** Independent fake transport shares only server state, not the owner's registry. */
+        async send({ body }) { return body.map(reply); },
+      } });
+    await expect(recovery.cleanup()).rejects.toThrow('unsettled_remote_outcome');
+    expect(recovery.summary()).toMatchObject({ verifiedSlots: 128, requests: 8 });
+    expect(values.size).toBe(0);
+    await expect(owner.cleanup()).rejects.toThrow('unsettled_remote_outcome');
+    expect(JSON.stringify(recovery.summary())).not.toContain(PRIVATE);
+  });
+
+  /** Trusted IDs must fail closed rather than falling back to unrecoverable random keys. */
+  it.each([
+    { runId: 'github-0-1', suite: 'redis' },
+    { runId: 'github-1-01', suite: 'redis' },
+    { runId: 'github-1-1', suite: 'unknown' },
+  ])('refuses unsupported trusted identity %#',
+    /** These otherwise valid generic slugs cannot enter the trusted namespace. */
+    (identity) => {
+      expect(() => scope(identity)).toThrow('invalid_identity');
+      expect(wire).toHaveLength(0);
+    }
+  );
+
   /** Verify actual application composition, daily short-circuit and client resets. */
-  it('preserves application dual-window behavior through the guarded SDK', async () => {
-    const owner = scope();
+  it.each([false, true])('preserves application dual-window behavior with trusted slots=%s',
+    /** Confirm actual app composition uses separate daily/hourly state in either namespace. */
+    async (trusted) => {
+    const owner = trusted ? trustedScope().owner : scope();
     const previousEnvironment = process.env;
     let applicationRedis;
     process.env = { ...previousEnvironment, NODE_ENV: 'test', VERCEL: '',
@@ -186,8 +361,13 @@ describe('shared Redis integration boundary', () => {
         success: true, remaining: 29, limit: 30, window: 'hourly',
       });
       const firstCommands = allCommands();
-      expect(firstCommands[0][3]).toContain('rl:free:insert:daily:');
-      expect(firstCommands[2][3]).toContain('rl:free:insert:hourly:');
+      if (trusted) {
+        expect(firstCommands[0][3]).toMatch(/:redis:0$/);
+        expect(firstCommands[2][3]).toMatch(/:redis:1$/);
+      } else {
+        expect(firstCommands[0][3]).toContain('rl:free:insert:daily:');
+        expect(firstCommands[2][3]).toContain('rl:free:insert:hourly:');
+      }
       applicationRedis.resetRedisClient();
       expect(await checkRateLimit('user:offline', 'free', 'insert')).toMatchObject({
         success: true, remaining: 28, limit: 30, window: 'hourly',
