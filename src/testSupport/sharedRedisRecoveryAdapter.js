@@ -260,6 +260,7 @@ function createRecoveryTransport(policy, { fetchImpl = globalThis.fetch, signal 
   return Object.freeze({ url, token,
     /** Send only DEL/EXISTS batches produced by the existing library; never follow redirects or retry. */
     async send({ path, body, signal: requestSignal }) {
+      if (Date.now() >= Date.parse(policy.expiresAt)) refuse('policy_expired');
       if (signal?.aborted || path?.length !== 1 || path[0] !== 'pipeline'
         || !Array.isArray(body) || body.length !== 32
         || body.some(command => !Array.isArray(command) || command.length !== 2

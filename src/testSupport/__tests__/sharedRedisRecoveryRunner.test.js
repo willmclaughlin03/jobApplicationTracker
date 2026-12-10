@@ -5,8 +5,8 @@ const { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync 
 const { join, resolve, relative, isAbsolute } = require('node:path');
 const yaml = require('js-yaml');
 const {
-  contractDigest, readReceipt, writeReceipt, claimProcessLock, createSummaryReader,
-  superviseWriter, prepareRecovery,
+  WRITER_LIMITS, contractDigest, readReceipt, writeReceipt, claimProcessLock, createSummaryReader,
+  superviseWriter, runWriter, prepareRecovery,
 } = require('../../../scripts/run-shared-redis-recovery');
 const { REPOSITORY, WRITER_WORKFLOW, RECOVERY_WORKFLOW, writerIdentity } = require('../sharedRedisRecoveryAdapter');
 
@@ -24,6 +24,7 @@ beforeEach(() => {
 
 /** Delete only this test's verified descendant; never clean a worktree or a shared evidence root. */
 afterEach(() => {
+  jest.restoreAllMocks();
   const child = relative(TMP, directory);
   if (!child || child.startsWith('..') || isAbsolute(child)) throw new Error('unsafe test cleanup');
   rmSync(directory, { recursive: true, force: true });
@@ -34,7 +35,16 @@ function childFixture() {
   const child = new EventEmitter();
   child.pid = 4321;
   child.stdout = new PassThrough(); child.stderr = new PassThrough();
+  child.unref = jest.fn(() => {
+    expect(child.stdout.destroyed).toBe(true);
+    expect(child.stderr.destroyed).toBe(true);
+  });
   return child;
+}
+
+/** Give synthetic supervisor calls a live deadline without reading real approval or credential inputs. */
+function writerPolicy() {
+  return { expiresAt: new Date(Date.now() + 60000).toISOString() };
 }
 
 /** Represent kernel-confirmed process-group absence, not a guessed elapsed-time settlement. */
@@ -60,8 +70,15 @@ function recoveryFixture() {
     suites: ['redis', 'rate-limit', 'full-pipeline'] };
   const stop = { ...expected, schemaVersion: 1, kind: 'writer_stop', stoppedAt: new Date(now).toISOString(),
     writerStopped: true, remoteOutcome: 'ambiguous', cancelled: true, exitCode: null };
-  writeReceipt('start.json', start, join(directory, 'writer-start'));
-  writeReceipt('stop.json', stop, join(directory, 'writer-stop'));
+  const recovery = yaml.load(readFileSync(join(ROOT, RECOVERY_WORKFLOW), 'utf8')).jobs.recovery;
+  for (const [kind, receipt] of [['start', start], ['stop', stop]]) {
+    const download = recovery.steps.find(step => step.with?.['artifact-ids'] === '${{ steps.inspect.outputs.' + kind + '-id }}');
+    const destination = join(directory, relative('.tmp/shared-redis-recovery', download.with.path));
+    // The pinned action adds the artifact name for ID downloads unless merge-multiple is true.
+    const extraction = download.with.name || download.with['merge-multiple'] === true
+      ? destination : join(destination, `shared-redis-writer-v1-111-1-${kind}`);
+    writeReceipt(`${kind}.json`, receipt, extraction);
+  }
   const github = { get: jest.fn(async path => {
     const isWriter = path.includes('/111/') || path.endsWith('integration.yml');
     const workflow = isWriter ? WRITER_WORKFLOW : RECOVERY_WORKFLOW;
@@ -88,6 +105,25 @@ function recoveryFixture() {
     SHARED_REDIS_RECOVERY_POLICY: JSON.stringify(policy), UPSTASH_REDIS_REST_URL: policy.expectedRedisUrl,
     UPSTASH_REDIS_REST_TOKEN: SENTINEL, ORIGINAL_RUN_ID: '111', ORIGINAL_RUN_ATTEMPT: '1',
   } };
+}
+
+/** Reuse synthetic receipts/metadata for the active writer; all filesystem effects stay in its test directory. */
+function writerFixture() {
+  const fixture = recoveryFixture();
+  fixture.context = { ...fixture.context, runId: '111', workflow: WRITER_WORKFLOW };
+  writeReceipt('start.json', readReceipt(join(directory, 'writer-start', 'start.json')), directory);
+  const commandFile = join(directory, 'command.sh');
+  writeFileSync(commandFile, 'node scripts/run-trusted-integration.js');
+  const get = fixture.github.get;
+  fixture.github.get = jest.fn(async path => {
+    const result = await get(path);
+    if (path.includes('/runs?')) return { total_count: 1, workflow_runs: [{ id: 111 }] };
+    if (path.includes('/jobs?')) return { ...result, jobs: result.jobs.map(job =>
+      job.name === 'integration' ? { ...job, status: 'in_progress' } : job) };
+    if (path.includes('/attempts/')) return { ...result, status: 'in_progress' };
+    return result;
+  });
+  return { ...fixture, commandFile };
 }
 
 describe('shared Redis writer supervisor and local exclusion', () => {
@@ -131,7 +167,7 @@ describe('shared Redis writer supervisor and local exclusion', () => {
     const spawnProcess = jest.fn(() => {
       queueMicrotask(() => child.emit('close', 7)); return child;
     });
-    const result = await superviseWriter({ platform: 'linux', spawnProcess, kill: absentGroup,
+    const result = await superviseWriter({ policy: writerPolicy(), platform: 'linux', spawnProcess, kill: absentGroup,
       env: { SHARED_REDIS_RECOVERY_POLICY: SENTINEL, GITHUB_TOKEN: SENTINEL, TEST_SUPABASE_URL: 'synthetic' } });
     expect(result).toMatchObject({ writerStopped: true, cancelled: false, exitCode: 7 });
     const options = spawnProcess.mock.calls[0][2];
@@ -147,7 +183,7 @@ describe('shared Redis writer supervisor and local exclusion', () => {
       queueMicrotask(() => child.emit('close', null));
     });
     const spawnProcess = () => { queueMicrotask(() => controller.abort()); return child; };
-    const result = await superviseWriter({ env: {}, platform: 'linux', spawnProcess, kill, signal: controller.signal });
+    const result = await superviseWriter({ policy: writerPolicy(), env: {}, platform: 'linux', spawnProcess, kill, signal: controller.signal });
     expect(result).toMatchObject({ writerStopped: true, cancelled: true, exitCode: null });
     expect(kill.mock.calls.some(([, signal]) => signal === 'SIGKILL')).toBe(true);
   });
@@ -156,8 +192,9 @@ describe('shared Redis writer supervisor and local exclusion', () => {
     const child = childFixture();
     const spawnProcess = () => { queueMicrotask(() => child.emit('close', 0)); return child; };
     const kill = () => { const error = new Error(SENTINEL); error.code = 'EPERM'; throw error; };
-    const result = await superviseWriter({ env: {}, platform: 'linux', spawnProcess, kill, stopMs: 5 });
+    const result = await superviseWriter({ policy: writerPolicy(), env: {}, platform: 'linux', spawnProcess, kill, stopMs: 5 });
     expect(result.writerStopped).toBe(false);
+    expect(child.unref).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(result).includes(SENTINEL)).toBe(false);
   });
 
@@ -172,7 +209,7 @@ describe('shared Redis writer supervisor and local exclusion', () => {
       }
     });
     const spawnProcess = () => { queueMicrotask(() => child.emit('exit', 0)); return child; };
-    const result = await superviseWriter({ env: {}, platform: 'linux', spawnProcess, kill });
+    const result = await superviseWriter({ policy: writerPolicy(), env: {}, platform: 'linux', spawnProcess, kill });
     expect(result).toMatchObject({ cancelled: true, writerStopped: true });
     expect(kill.mock.calls.some(([, signal]) => signal === 'SIGKILL')).toBe(true);
   });
@@ -180,16 +217,77 @@ describe('shared Redis writer supervisor and local exclusion', () => {
   it('handles cancellation before launch and a child that never acknowledges termination', async () => {
     const controller = new AbortController(); controller.abort();
     const spawnProcess = jest.fn();
-    await expect(superviseWriter({ env: {}, platform: 'linux', spawnProcess, signal: controller.signal }))
+    await expect(superviseWriter({ policy: writerPolicy(), env: {}, platform: 'linux', spawnProcess, signal: controller.signal }))
       .rejects.toThrow('writer_platform_or_cancellation');
     expect(spawnProcess).not.toHaveBeenCalled();
-    const result = await superviseWriter({ env: {}, platform: 'linux', spawnProcess: childFixture,
+    const child = childFixture();
+    const result = await superviseWriter({ policy: writerPolicy(), env: {}, platform: 'linux', spawnProcess: () => child,
       kill: () => {}, durationMs: 5, stopMs: 5 });
     expect(result).toMatchObject({ cancelled: true, writerStopped: false });
+    expect(child.unref).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps interleaved pipe fragments and oversized-line state separate', async () => {
+    const child = childFixture();
+    const spawnProcess = () => {
+      queueMicrotask(() => {
+        child.stdout.write('Tests: 1 passed, ');
+        child.stderr.write('1 total\n');
+        child.stdout.write('\n');
+        child.stdout.write('x'.repeat(600));
+        child.stderr.write('Test Suites: 2 passed, 2 total\n');
+        child.stdout.write('\n');
+        child.stderr.write('Tests: 3 passed, ');
+        child.stdout.write(`${SENTINEL}\n`);
+        child.stderr.write('3 total\n');
+        child.emit('close', 0);
+      });
+      return child;
+    };
+    const result = await superviseWriter({ policy: writerPolicy(), env: {}, platform: 'linux', spawnProcess, kill: absentGroup });
+    expect(result.testSummary).toEqual({
+      suites: { passed: 2, failed: 0, skipped: 0, todo: 0, total: 2 },
+      tests: { passed: 3, failed: 0, skipped: 0, todo: 0, total: 3 },
+    });
+    const reader = createSummaryReader();
+    reader.push(Buffer.from('Tests: 1 passed, '), 'stdout');
+    reader.push(Buffer.from('1 total\n'), 'stderr');
+    expect(reader.result()).toEqual({});
+  });
+
+  it('cancels when the combined streams exceed the shared 1 MiB cap', async () => {
+    const child = childFixture();
+    const kill = jest.fn((_pid, signal) => {
+      if (signal === 0) absentGroup();
+      queueMicrotask(() => child.emit('close', null));
+    });
+    const spawnProcess = () => {
+      queueMicrotask(() => {
+        child.stdout.write(Buffer.alloc(WRITER_LIMITS.outputBytes / 2, 'x'));
+        child.stderr.write(Buffer.alloc(WRITER_LIMITS.outputBytes / 2, 'x'));
+        expect(kill).not.toHaveBeenCalled();
+        child.stderr.write('x');
+      });
+      return child;
+    };
+    const result = await superviseWriter({ policy: writerPolicy(), env: {}, platform: 'linux', spawnProcess, kill });
+    expect(result).toMatchObject({ cancelled: true, writerStopped: true, testSummary: {} });
+    expect(kill).toHaveBeenCalledWith(-child.pid, 'SIGKILL');
+  });
+
+  it.each([0, 1])('refuses spawning at or after approval expiry without waiting for cancellation (%i ms)', async elapsed => {
+    const policy = writerPolicy();
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse(policy.expiresAt) + elapsed);
+    const controller = new AbortController();
+    const spawnProcess = jest.fn();
+    await expect(superviseWriter({ policy, env: {}, platform: 'linux', spawnProcess, signal: controller.signal }))
+      .rejects.toThrow('policy_expired');
+    expect(controller.signal.aborted).toBe(false);
+    expect(spawnProcess).not.toHaveBeenCalled();
   });
 
   (process.platform === 'linux' ? it : it.skip)('observes native POSIX process-group exit with a synthetic child', async () => {
-    const result = await superviseWriter({ env: {},
+    const result = await superviseWriter({ policy: writerPolicy(), env: {},
       spawnProcess: (_command, _args, options) => spawn(process.execPath, ['-e', 'process.exit(0)'], options),
     });
     expect(result).toMatchObject({ writerStopped: true, cancelled: false, exitCode: 0 });
@@ -197,6 +295,45 @@ describe('shared Redis writer supervisor and local exclusion', () => {
 });
 
 describe('durable claims and refusal before Redis I/O', () => {
+  it('retains the writer lock and withholds stop evidence after unreferencing an unverified child', async () => {
+    const f = writerFixture();
+    const child = childFixture();
+    f.supervise = options => superviseWriter({ ...options, platform: 'linux', spawnProcess: () => child,
+      kill: () => {}, durationMs: 5, stopMs: 5 });
+    await expect(runWriter(f, f.commandFile, {})).rejects.toThrow('writer_stop_unverified');
+    expect(child.unref).toHaveBeenCalledTimes(1);
+    expect(existsSync(join(directory, 'process.lock'))).toBe(true);
+    expect(existsSync(join(directory, 'stop.json'))).toBe(false);
+    expect(existsSync(join(directory, 'test-counts.json'))).toBe(false);
+  });
+
+  it('does not mark dispatch when approval has already expired after metadata checks', async () => {
+    const f = writerFixture();
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse(f.policy.expiresAt));
+    f.supervise = jest.fn();
+    await expect(runWriter(f, f.commandFile, {})).rejects.toThrow('policy_expired');
+    expect(f.supervise).not.toHaveBeenCalled();
+    expect(existsSync(join(directory, 'writer-dispatched.json'))).toBe(false);
+    expect(existsSync(join(directory, 'stop.json'))).toBe(false);
+  });
+
+  it('records expiry between the permanent dispatch claim and spawn without releasing ownership', async () => {
+    const f = writerFixture();
+    const spawnProcess = jest.fn();
+    f.supervise = options => {
+      expect(readReceipt(join(directory, 'writer-dispatched.json'))).toMatchObject({ runId: '111' });
+      jest.spyOn(Date, 'now').mockReturnValue(Date.parse(f.policy.expiresAt));
+      return superviseWriter({ ...options, platform: 'linux', spawnProcess });
+    };
+    await expect(runWriter(f, f.commandFile, {})).rejects.toThrow('policy_expired');
+    expect(spawnProcess).not.toHaveBeenCalled();
+    expect(readReceipt(join(directory, 'writer-dispatched.json'))).toEqual({
+      schemaVersion: 1, runId: '111', attempt: '1', spawnPrevented: 'policy_expired',
+    });
+    expect(existsSync(join(directory, 'process.lock'))).toBe(true);
+    expect(existsSync(join(directory, 'stop.json'))).toBe(false);
+  });
+
   it('prepares a bounded claim, requires its upload, then executes only once without upgrading the result', async () => {
     const f = recoveryFixture();
     await expect(prepareRecovery(f, f.env, false)).resolves.toBe(0);
@@ -245,6 +382,26 @@ describe('durable claims and refusal before Redis I/O', () => {
 });
 
 describe('manual workflow safety contracts', () => {
+  it('extracts each verified artifact ID directly where recovery reads its receipt', async () => {
+    const recovery = yaml.load(readFileSync(join(ROOT, RECOVERY_WORKFLOW), 'utf8')).jobs.recovery;
+    const downloads = recovery.steps.filter(step => step.uses?.startsWith('actions/download-artifact@'));
+    expect(downloads).toHaveLength(2);
+    for (const [index, kind] of ['start', 'stop'].entries()) {
+      expect(downloads[index].with).toEqual({
+        'github-token': '${{ github.token }}', repository: REPOSITORY,
+        'run-id': '${{ inputs.original_run_id }}',
+        'artifact-ids': '${{ steps.inspect.outputs.' + kind + '-id }}',
+        'merge-multiple': true, path: `.tmp/shared-redis-recovery/writer-${kind}`,
+      });
+    }
+    const f = recoveryFixture();
+    for (const kind of ['start', 'stop']) {
+      expect(readReceipt(join(directory, `writer-${kind}`, `${kind}.json`)).kind).toBe(`writer_${kind}`);
+    }
+    await expect(prepareRecovery(f, f.env, false)).resolves.toBe(0);
+    expect(f.recover).not.toHaveBeenCalled();
+  });
+
   it('keeps both workflows in the same non-cancelling infrastructure group with staging guards', () => {
     for (const name of ['integration', 'redis-recovery']) {
       const workflow = yaml.load(readFileSync(join(ROOT, `.github/workflows/${name}.yml`), 'utf8'));

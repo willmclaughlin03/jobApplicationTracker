@@ -183,6 +183,27 @@ describe('shared Redis recovery authorization and attribution', () => {
 });
 
 describe('bounded decoded transport and independent recovery', () => {
+  /** Freeze approval time so transport tests remain independent of the host's wall clock. */
+  beforeEach(() => { jest.spyOn(Date, 'now').mockReturnValue(NOW); });
+  /** Restore the real clock after each isolated transport scenario. */
+  afterEach(() => { jest.restoreAllMocks(); });
+
+  it.each([0, 1])('refuses every send at or after expiry even before its abort timer runs (%i ms)', async elapsed => {
+    const policy = fixturePolicy();
+    const controller = new AbortController();
+    const request = { path: ['pipeline'], body: Array.from({ length: 32 }, () => ['exists', 'synthetic']),
+      signal: new AbortController().signal };
+    const fetchImpl = jest.fn(async () => jsonResponse(Array.from({ length: 32 }, () => ({ result: 0 }))));
+    const transport = createRecoveryTransport(policy, { fetchImpl, signal: controller.signal });
+    Date.now.mockReturnValue(Date.parse(policy.expiresAt) - 1);
+    await expect(transport.send(request)).resolves.toHaveLength(32);
+    Date.now.mockReturnValue(Date.parse(policy.expiresAt) + elapsed);
+    await expect(transport.send(request)).rejects.toThrow('policy_expired');
+    await expect(transport.send(request)).rejects.toThrow('policy_expired');
+    expect(controller.signal.aborted).toBe(false);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
   it('limits GitHub calls and suppresses redirect, payload and exception details', async () => {
     const fetchImpl = jest.fn(async () => jsonResponse({ total_count: 0 }));
     const github = createGitHubReader(SENTINEL, { fetchImpl });

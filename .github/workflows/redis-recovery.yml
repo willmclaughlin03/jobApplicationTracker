@@ -79,6 +79,7 @@ jobs:
           repository: willmclaughlin03/jobApplicationTracker
           run-id: ${{ inputs.original_run_id }}
           artifact-ids: ${{ steps.inspect.outputs.start-id }}
+          merge-multiple: true
           path: .tmp/shared-redis-recovery/writer-start
 
       - name: Download the attributed stop receipt
@@ -89,6 +90,7 @@ jobs:
           repository: willmclaughlin03/jobApplicationTracker
           run-id: ${{ inputs.original_run_id }}
           artifact-ids: ${{ steps.inspect.outputs.stop-id }}
+          merge-multiple: true
           path: .tmp/shared-redis-recovery/writer-stop
 
       - name: Prepare the one-attempt recovery claim

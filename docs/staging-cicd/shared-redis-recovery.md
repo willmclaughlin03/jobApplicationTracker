@@ -2,10 +2,14 @@
 
 This is implementation preparation, not hosted qualification or authorization to
 dispatch either workflow. Gate 1 remains open; Gate 5A remains unpassed. The
-[continuation amendment](../UIDesign/gate1-preproduction-continuation-amendment.md),
-[source/WAF amendment](../UIDesign/gate1-source-waf-evidence-amendment.md), and
-[historical contracts](../UIDesign/error-pages-auth-correctness-remediation-plan.md)
-retain their authority. No application source, canonical migration, recovery
+continuation amendment (`gate1-preproduction-continuation-amendment.md`), source/WAF
+amendment (`gate1-source-waf-evidence-amendment.md`), and historical contracts
+(`error-pages-auth-correctness-remediation-plan.md`) retain their authority. These
+governing documents are maintained outside Git in the owner's `docs/UIDesign/`
+review set. Authorized operators must obtain the approved copies and their
+revision/approval evidence from decision owner Will McLaughlin before relying on
+them; this checkout does not contain them or replace their approval requirements.
+No application source, canonical migration, recovery
 library, dependency lockfile or existing trusted-runner command is changed here.
 
 ## Approval and provenance boundary
@@ -91,6 +95,11 @@ starting just before expiry does not extend the approved window.
 The recovery workflow is manual and staging-only. Inputs identify the original
 Trusted Integration run and exact attempt. It checks out the approved recovery
 source, never executable content from an artifact or an arbitrary old ref.
+
+Before dispatching recovery, `.github/workflows/redis-recovery.yml` must exist on
+the default branch, `main`, so GitHub can accept its manual dispatch. Continue to
+target `staging` (`refs/heads/staging`) for the recovery run. This prerequisite
+gates recovery dispatch only; it is not a prerequisite for the writer run.
 
 Both workflows use the same repository concurrency group,
 `integration-test-infrastructure`, with `cancel-in-progress: false`. Atomic

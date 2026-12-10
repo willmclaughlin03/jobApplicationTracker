@@ -67,18 +67,18 @@ function claimProcessLock(directory = DIRECTORY) {
 /** Retain only numeric Jest aggregate counts; all arbitrary child output is discarded in memory. */
 function createSummaryReader() {
   const summary = {};
-  let pending = '';
-  let dropping = false;
+  const streams = { stdout: { pending: '', dropping: false }, stderr: { pending: '', dropping: false } };
   let bytes = 0;
   return {
-    /** Limit total output and parse complete short lines without persisting raw failure diagnostics. */
-    push(chunk) {
+    /** Share the byte cap while keeping each pipe's partial lines and oversized-line state separate. */
+    push(chunk, stream = 'stdout') {
       bytes += chunk.length;
       if (bytes > WRITER_LIMITS.outputBytes) return false;
+      const state = streams[stream];
       for (const character of chunk.toString('utf8')) {
         if (character === '\n') {
-          if (!dropping) {
-            const line = stripVTControlCharacters(pending).trim();
+          if (!state.dropping) {
+            const line = stripVTControlCharacters(state.pending).trim();
             const match = /^(Test Suites|Tests):\s*((?:\d+ (?:passed|failed|skipped|todo), )*\d+ total)$/.exec(line);
             if (match) {
               const counts = { passed: 0, failed: 0, skipped: 0, todo: 0, total: 0 };
@@ -91,10 +91,10 @@ function createSummaryReader() {
               }
             }
           }
-          pending = ''; dropping = false;
-        } else if (!dropping) {
-          pending += character;
-          if (pending.length > 512) { pending = ''; dropping = true; }
+          state.pending = ''; state.dropping = false;
+        } else if (!state.dropping) {
+          state.pending += character;
+          if (state.pending.length > 512) { state.pending = ''; state.dropping = true; }
         }
       }
       return true;
@@ -105,7 +105,7 @@ function createSummaryReader() {
 }
 
 /** Launch only the existing serial runner in its own POSIX process group and prove the group exits. */
-async function superviseWriter({ env, signal, spawnProcess = spawn, kill = process.kill.bind(process),
+async function superviseWriter({ env, policy, signal, spawnProcess = spawn, kill = process.kill.bind(process),
   platform = process.platform, durationMs = WRITER_LIMITS.durationMs, stopMs = WRITER_LIMITS.stopMs }) {
   if (platform !== 'linux' || signal?.aborted) refuse('writer_platform_or_cancellation');
   const childEnv = { ...env };
@@ -158,6 +158,7 @@ async function superviseWriter({ env, signal, spawnProcess = spawn, kill = proce
       };
       signal?.addEventListener('abort', onAbort, { once: true });
       if (signal?.aborted) { onAbort(); finish(false); return; }
+      if (Date.now() >= Date.parse(policy.expiresAt)) refuse('policy_expired');
       try {
         child = spawnProcess(process.execPath, [join(ROOT, 'scripts', 'run-trusted-integration.js')], {
           cwd: ROOT, env: childEnv, detached: true, shell: false,
@@ -179,8 +180,8 @@ async function superviseWriter({ env, signal, spawnProcess = spawn, kill = proce
         // A descendant outliving the serial runner cannot retain namespace ownership.
         if (!completed) onAbort();
       });
-      child.stdout.on('data', chunk => { if (!summary.push(chunk)) onAbort(); });
-      child.stderr.on('data', chunk => { if (!summary.push(chunk)) onAbort(); });
+      child.stdout.on('data', chunk => { if (!summary.push(chunk, 'stdout')) onAbort(); });
+      child.stderr.on('data', chunk => { if (!summary.push(chunk, 'stderr')) onAbort(); });
       child.stdout.on('error', onAbort); child.stderr.on('error', onAbort);
       poll = setInterval(checkStopped, 25);
       timer = setTimeout(onAbort, durationMs);
@@ -189,6 +190,8 @@ async function superviseWriter({ env, signal, spawnProcess = spawn, kill = proce
     clearTimeout(timer); clearTimeout(cancellationTimer); clearInterval(poll);
     signal?.removeEventListener('abort', onAbort);
     child?.stdout?.destroy(); child?.stderr?.destroy();
+    // Dropping local handles allows failure reporting; it does not prove group termination.
+    child?.unref();
   }
 }
 
@@ -215,26 +218,38 @@ async function prepareWriter(inputs) {
 /** Validate the custom-shell command and persisted start identity before supervising the exact runner. */
 async function runWriter(inputs, commandFile, env) {
   const { context, policy, github, signal } = inputs;
+  const directory = inputs.directory ?? DIRECTORY;
+  const supervise = inputs.supervise ?? superviseWriter;
   if (statSync(commandFile).size > 256
     || readFileSync(commandFile, 'utf8').trim() !== 'node scripts/run-trusted-integration.js') refuse('writer_command');
-  const start = parse(startSchema, readReceipt(join(DIRECTORY, 'start.json')), 'invalid_start_receipt');
+  const start = parse(startSchema, readReceipt(join(directory, 'start.json')), 'invalid_start_receipt');
   const expected = writerIdentity(context, policy, contractDigest());
   for (const [key, value] of Object.entries(expected)) if (start[key] !== value) refuse('receipt_mismatch');
   await verifyRun(github, context, policy, false);
   await excludeOtherRuns(github, WRITER_WORKFLOW, policy.approvedAt, context.runId);
   await findArtifacts(github, context, [writerArtifactNames(context)[0]]);
-  const release = claimProcessLock();
+  if (Date.now() >= Date.parse(policy.expiresAt)) refuse('policy_expired');
+  const release = claimProcessLock(directory);
   let stopped = false;
   try {
-    writeReceipt('writer-dispatched.json', { schemaVersion: 1, runId: context.runId, attempt: context.attempt });
-    const result = await superviseWriter({ env, signal });
+    const dispatch = { schemaVersion: 1, runId: context.runId, attempt: context.attempt };
+    writeReceipt('writer-dispatched.json', dispatch, directory);
+    let result;
+    try { result = await supervise({ env, policy, signal }); }
+    catch (error) {
+      if (error?.message === 'Shared Redis adapter: policy_expired') {
+        // Preserve the consumed claim and lock, but record that expiry prevented any spawn.
+        writeFileSync(join(directory, 'writer-dispatched.json'), JSON.stringify({ ...dispatch, spawnPrevented: 'policy_expired' }));
+      }
+      throw error;
+    }
     stopped = result.writerStopped;
     if (!stopped) refuse('writer_stop_unverified');
     const receipt = { ...expected, schemaVersion: 1, kind: 'writer_stop',
       stoppedAt: new Date().toISOString(), writerStopped: true, remoteOutcome: 'ambiguous',
       cancelled: result.cancelled, exitCode: result.exitCode };
-    writeReceipt('stop.json', parse(stopSchema, receipt, 'invalid_stop_receipt'));
-    writeReceipt('test-counts.json', { schemaVersion: 1, ...result.testSummary });
+    writeReceipt('stop.json', parse(stopSchema, receipt, 'invalid_stop_receipt'), directory);
+    writeReceipt('test-counts.json', { schemaVersion: 1, ...result.testSummary }, directory);
     return result.cancelled ? 1 : (result.exitCode ?? 1);
   } finally { if (stopped) release(); }
 }
