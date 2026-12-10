@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-09` - `Shared Redis independent recovery preparation`: Reserve 128 reconstructable slots per trusted run/attempt/suite and add a target-bound cleanup library with eight-request, byte and monotonic time bounds. Preserve local random namespaces, real SDK limiter behavior and ambiguous failure latching; reject duplicate trusted ownership across module resets. All 153 focused offline tests across three suites, targeted ESLint and whitespace checks pass. Live execution still requires an approved adapter, independent writer/target verification and Supabase cleanup readiness; trusted slot writes do not qualify unusual original key-byte handling.
+
 - `2026-12-09` - `Shared Redis SDK rejection tracking`: Record a static submission_failed teardown failure before removing rejected SDK submissions, while preserving sanitized NOSCRIPT fallback through direct, auto-pipeline and explicit batch clients. Add early SDK failure, script initialization and error-redaction coverage. All 74 helper tests, targeted ESLint and whitespace checks pass; CodeRabbit CLI is unavailable.
 
 - `2026-12-09` - `Shared Redis script submission tracking`: Wrap createScript results so Script.exec promises participate in settlement before cleanup, preserving pipeline, multi and autoPipeline tracking. Add delayed-initialization regressions with auto-pipelining enabled and disabled. All 64 helper tests, targeted ESLint and whitespace checks pass; CodeRabbit CLI is unavailable.
