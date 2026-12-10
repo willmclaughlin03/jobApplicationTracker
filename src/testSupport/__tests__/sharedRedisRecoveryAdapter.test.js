@@ -100,9 +100,16 @@ describe('shared Redis recovery authorization and attribution', () => {
 
   it.each(['http://synthetic.upstash.io', 'https://synthetic.upstash.io/pipeline',
     'https://synthetic.upstash.io?secret=value', 'https://secret@synthetic.upstash.io',
+    'https://synthetic.upstash.io:443', 'https://synthetic.upstash.io:443/',
     'https://synthetic.upstash.io.evil.invalid'])('refuses an unapproved target form %s', expectedRedisUrl => {
     expect(() => readPolicy(fixtureEnv({ ...fixturePolicy(), expectedRedisUrl }), NOW)).toThrow('target_mismatch');
   });
+
+  it.each(['https://synthetic.upstash.io', 'https://synthetic.upstash.io/'])(
+    'accepts the canonical origin with only an optional trailing slash: %s', expectedRedisUrl => {
+      expect(readPolicy(fixtureEnv({ ...fixturePolicy(), expectedRedisUrl }), NOW).expectedRedisUrl).toBe(expectedRedisUrl);
+    }
+  );
 
   it.each([
     ['GITHUB_REPOSITORY', 'other/repository'], ['GITHUB_REF', 'refs/heads/main'],
@@ -204,6 +211,20 @@ describe('bounded decoded transport and independent recovery', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it.each([0, 1])('refuses expiry between send validation and fetch dispatch (%i ms)', async elapsed => {
+    const policy = fixturePolicy();
+    const signal = new AbortController().signal;
+    const fetchImpl = jest.fn();
+    const transport = createRecoveryTransport(policy, { fetchImpl, signal });
+    Date.now.mockReturnValue(Date.parse(policy.expiresAt) - 1);
+    const operation = transport.send({ path: ['pipeline'],
+      body: Array.from({ length: 32 }, () => ['exists', 'synthetic']), signal });
+    Date.now.mockReturnValue(Date.parse(policy.expiresAt) + elapsed);
+    await expect(operation).rejects.toThrow('request_unverified');
+    expect(signal.aborted).toBe(false);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('limits GitHub calls and suppresses redirect, payload and exception details', async () => {
     const fetchImpl = jest.fn(async () => jsonResponse({ total_count: 0 }));
     const github = createGitHubReader(SENTINEL, { fetchImpl });
@@ -229,11 +250,73 @@ describe('bounded decoded transport and independent recovery', () => {
       [8, 128, ['unsettled_remote_outcome']], [8, 128, ['unsettled_remote_outcome']], [8, 128, ['unsettled_remote_outcome']],
     ]);
     expect(fetchImpl.mock.calls.every(([url, options]) => url === 'https://synthetic.upstash.io/pipeline'
-      && options.redirect === 'error' && Buffer.byteLength(options.body) <= 8192
-      && JSON.parse(options.body).every(command => /^integration-test:recovery-v1:github-111-1:(redis|rate-limit|full-pipeline):\d+$/.test(command[1]))))
+      && options.redirect === 'error' && Buffer.byteLength(options.body) <= 8192))
       .toBe(true);
+    const expectedBatches = [];
+    for (const suite of ['redis', 'rate-limit', 'full-pipeline']) {
+      for (let offset = 0; offset < 128; offset += 32) {
+        for (const command of ['del', 'exists']) {
+          expectedBatches.push(Array.from({ length: 32 }, (_, index) =>
+            [command, `integration-test:recovery-v1:github-111-1:${suite}:${offset + index}`]));
+        }
+      }
+    }
+    expect(fetchImpl.mock.calls.map(([, options]) => JSON.parse(options.body))).toEqual(expectedBatches);
     expect(JSON.stringify(report).includes(SENTINEL)).toBe(false);
     expect(JSON.stringify(report).includes('integration-test:')).toBe(false);
+  });
+
+  it.each([0, 1])('records expiry before cleanup without starting a suite (%i ms)', async elapsed => {
+    const policy = fixturePolicy();
+    const signal = new AbortController().signal;
+    Date.now.mockReturnValue(Date.parse(policy.expiresAt) + elapsed);
+    const fetchImpl = jest.fn();
+    const report = await recoverNamespaces({ identity: { runId: '111', attempt: '1' }, policy, signal, fetchImpl });
+    expect(report).toMatchObject({ reason: 'policy_expired', suites: [], cancelled: false,
+      originalRunQualified: false, remoteOutcome: 'ambiguous' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('records mid-suite expiry, preserves verified counts and never starts later suites', async () => {
+    const policy = fixturePolicy();
+    const fetchImpl = jest.fn(async () => {
+      if (fetchImpl.mock.calls.length === 3) {
+        Date.now.mockReturnValue(Date.parse(policy.expiresAt));
+        throw new Error(SENTINEL);
+      }
+      return jsonResponse(Array.from({ length: 32 }, () => ({ result: 0 })));
+    });
+    const report = await recoverNamespaces({ identity: { runId: '111', attempt: '1' }, policy, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(report).toMatchObject({ reason: 'policy_expired', originalRunQualified: false, remoteOutcome: 'ambiguous' });
+    expect(report.suites).toHaveLength(1);
+    expect(report.suites[0]).toMatchObject({ suite: 'redis', verifiedSlots: 32,
+      failures: expect.arrayContaining(['cleanup_unverified', 'unsettled_remote_outcome']) });
+    expect(JSON.stringify(report).includes(SENTINEL)).toBe(false);
+  });
+
+  it('retains a completed suite when approval expires before the next suite starts', async () => {
+    const policy = fixturePolicy();
+    const fetchImpl = jest.fn(async () => {
+      if (fetchImpl.mock.calls.length === 8) Date.now.mockReturnValue(Date.parse(policy.expiresAt));
+      return jsonResponse(Array.from({ length: 32 }, () => ({ result: 0 })));
+    });
+    const report = await recoverNamespaces({ identity: { runId: '111', attempt: '1' }, policy, fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(8);
+    expect(report).toMatchObject({ reason: 'policy_expired', originalRunQualified: false, remoteOutcome: 'ambiguous' });
+    expect(report.suites).toHaveLength(1);
+    expect(report.suites[0]).toMatchObject({ suite: 'redis', requests: 8, verifiedSlots: 128,
+      failures: ['unsettled_remote_outcome'] });
+  });
+
+  it('keeps Redis failures before expiry as unverified cleanup without an expiry reason', async () => {
+    const fetchImpl = jest.fn(async () => { throw new Error(SENTINEL); });
+    const report = await recoverNamespaces({ identity: { runId: '111', attempt: '1' }, policy: fixturePolicy(), fetchImpl });
+    expect(fetchImpl).toHaveBeenCalledTimes(24);
+    expect(report).toMatchObject({ reason: null, originalRunQualified: false, remoteOutcome: 'ambiguous' });
+    expect(report.suites).toHaveLength(3);
+    expect(report.suites.every(suite => suite.verifiedSlots === 0 && suite.failures.includes('cleanup_unverified'))).toBe(true);
+    expect(JSON.stringify(report).includes(SENTINEL)).toBe(false);
   });
 
   it.each([null, { error: false, result: 0 }, { error: '', result: 0 }, { result: 2 }])(

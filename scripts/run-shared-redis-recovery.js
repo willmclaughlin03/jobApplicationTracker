@@ -104,9 +104,10 @@ function createSummaryReader() {
   };
 }
 
-/** Launch only the existing serial runner in its own POSIX process group and prove the group exits. */
+/** Launch the serial runner within the remaining job budget and prove its POSIX process group exits. */
 async function superviseWriter({ env, policy, signal, spawnProcess = spawn, kill = process.kill.bind(process),
-  platform = process.platform, durationMs = WRITER_LIMITS.durationMs, stopMs = WRITER_LIMITS.stopMs }) {
+  platform = process.platform, durationMs = WRITER_LIMITS.durationMs, stopMs = WRITER_LIMITS.stopMs,
+  deadlineMs = Date.now() + durationMs }) {
   if (platform !== 'linux' || signal?.aborted) refuse('writer_platform_or_cancellation');
   const childEnv = { ...env };
   for (const name of ['SHARED_REDIS_RECOVERY_POLICY', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN']) {
@@ -159,6 +160,7 @@ async function superviseWriter({ env, policy, signal, spawnProcess = spawn, kill
       signal?.addEventListener('abort', onAbort, { once: true });
       if (signal?.aborted) { onAbort(); finish(false); return; }
       if (Date.now() >= Date.parse(policy.expiresAt)) refuse('policy_expired');
+      if (!Number.isFinite(deadlineMs) || Date.now() >= deadlineMs) refuse('writer_deadline_elapsed');
       try {
         child = spawnProcess(process.execPath, [join(ROOT, 'scripts', 'run-trusted-integration.js')], {
           cwd: ROOT, env: childEnv, detached: true, shell: false,
@@ -184,7 +186,7 @@ async function superviseWriter({ env, policy, signal, spawnProcess = spawn, kill
       child.stderr.on('data', chunk => { if (!summary.push(chunk, 'stderr')) onAbort(); });
       child.stdout.on('error', onAbort); child.stderr.on('error', onAbort);
       poll = setInterval(checkStopped, 25);
-      timer = setTimeout(onAbort, durationMs);
+      timer = setTimeout(onAbort, Math.max(0, Math.min(durationMs, deadlineMs - Date.now())));
     });
   } finally {
     clearTimeout(timer); clearTimeout(cancellationTimer); clearInterval(poll);
@@ -225,21 +227,26 @@ async function runWriter(inputs, commandFile, env) {
   const start = parse(startSchema, readReceipt(join(directory, 'start.json')), 'invalid_start_receipt');
   const expected = writerIdentity(context, policy, contractDigest());
   for (const [key, value] of Object.entries(expected)) if (start[key] !== value) refuse('receipt_mismatch');
-  await verifyRun(github, context, policy, false);
+  const run = await verifyRun(github, context, policy, false);
   await excludeOtherRuns(github, WRITER_WORKFLOW, policy.approvedAt, context.runId);
   await findArtifacts(github, context, [writerArtifactNames(context)[0]]);
   if (Date.now() >= Date.parse(policy.expiresAt)) refuse('policy_expired');
+  // Setup, receipt uploads and metadata reads consume the same 25-minute job budget.
+  const deadlineMs = Date.parse(run.jobStartedAt) + WRITER_LIMITS.durationMs;
+  if (Date.now() >= deadlineMs) refuse('writer_deadline_elapsed');
   const release = claimProcessLock(directory);
   let stopped = false;
   try {
     const dispatch = { schemaVersion: 1, runId: context.runId, attempt: context.attempt };
     writeReceipt('writer-dispatched.json', dispatch, directory);
     let result;
-    try { result = await supervise({ env, policy, signal }); }
+    try { result = await supervise({ env, policy, signal, deadlineMs }); }
     catch (error) {
-      if (error?.message === 'Shared Redis adapter: policy_expired') {
+      const reason = ['policy_expired', 'writer_deadline_elapsed']
+        .find(code => error?.message === `Shared Redis adapter: ${code}`);
+      if (reason) {
         // Preserve the consumed claim and lock, but record that expiry prevented any spawn.
-        writeFileSync(join(directory, 'writer-dispatched.json'), JSON.stringify({ ...dispatch, spawnPrevented: 'policy_expired' }));
+        writeFileSync(join(directory, 'writer-dispatched.json'), JSON.stringify({ ...dispatch, spawnPrevented: reason }));
       }
       throw error;
     }

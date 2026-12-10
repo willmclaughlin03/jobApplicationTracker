@@ -126,10 +126,11 @@ function writerFixture() {
     const result = await get(path);
     if (path.includes('/runs?')) return { total_count: 1, workflow_runs: [{ id: 111 }] };
     if (path.includes('/jobs?')) return { ...result, jobs: result.jobs.map(job =>
-      job.name === 'integration' ? { ...job, status: 'in_progress' } : job) };
+      job.name === 'integration' ? { ...job, status: 'in_progress', started_at: fixture.startedAt } : job) };
     if (path.includes('/attempts/')) return { ...result, status: 'in_progress' };
     return result;
   });
+  fixture.startedAt = new Date(Date.now() - 1000).toISOString();
   return { ...fixture, commandFile };
 }
 
@@ -345,6 +346,84 @@ describe('shared Redis writer supervisor and local exclusion', () => {
 });
 
 describe('durable claims and refusal before Redis I/O', () => {
+  it('subtracts setup and metadata time from the job deadline and still writes verified stop evidence', async () => {
+    jest.useFakeTimers();
+    try {
+      const now = Date.now();
+      const f = writerFixture();
+      f.policy.expiresAt = new Date(now + 3600000).toISOString();
+      const deadlineMs = Date.parse(f.startedAt) + WRITER_LIMITS.durationMs;
+      jest.setSystemTime(now + 20 * 60000);
+      const get = f.github.get;
+      f.github.get = async path => {
+        const result = await get(path);
+        if (path.includes('/artifacts?')) jest.setSystemTime(now + 23 * 60000);
+        return result;
+      };
+      const child = childFixture();
+      const spawnProcess = jest.fn(() => child);
+      const kill = jest.fn((_pid, signal) => {
+        if (signal === 0) absentGroup();
+        queueMicrotask(() => child.emit('close', null));
+      });
+      f.supervise = jest.fn(options => superviseWriter({ ...options, platform: 'linux', spawnProcess, kill }));
+      const operation = runWriter(f, f.commandFile, {});
+      await jest.advanceTimersByTimeAsync(0);
+      expect(spawnProcess).toHaveBeenCalledTimes(1);
+      expect(f.supervise).toHaveBeenCalledWith(expect.objectContaining({ deadlineMs }));
+      await jest.advanceTimersByTimeAsync(deadlineMs - Date.now() - 1);
+      expect(kill).not.toHaveBeenCalledWith(-child.pid, 'SIGKILL');
+      await jest.advanceTimersByTimeAsync(1);
+      await expect(operation).resolves.toBe(1);
+      expect(kill).toHaveBeenCalledWith(-child.pid, 'SIGKILL');
+      expect(readReceipt(join(directory, 'stop.json'))).toMatchObject({ writerStopped: true, cancelled: true });
+    } finally { jest.useRealTimers(); }
+  });
+
+  it.each([undefined, 'invalid', '2099-01-01T00:00:00Z'])(
+    'refuses missing, malformed or future authenticated job-start metadata (%s)', async startedAt => {
+      const f = writerFixture();
+      const get = f.github.get;
+      f.github.get = async path => {
+        const result = await get(path);
+        if (path.includes('/jobs?')) result.jobs[1].started_at = startedAt;
+        return result;
+      };
+      f.supervise = jest.fn();
+      await expect(runWriter(f, f.commandFile, {})).rejects.toThrow('writer_job_start_unverified');
+      expect(f.supervise).not.toHaveBeenCalled();
+      expect(existsSync(join(directory, 'writer-dispatched.json'))).toBe(false);
+    }
+  );
+
+  it.each([0, 1])('does not claim a writer after setup consumes its budget (%i ms)', async elapsed => {
+    const f = writerFixture();
+    const deadlineMs = Date.parse(f.startedAt) + WRITER_LIMITS.durationMs;
+    f.policy.expiresAt = new Date(deadlineMs + 60000).toISOString();
+    jest.spyOn(Date, 'now').mockReturnValue(deadlineMs + elapsed);
+    f.supervise = jest.fn();
+    await expect(runWriter(f, f.commandFile, {})).rejects.toThrow('writer_deadline_elapsed');
+    expect(f.supervise).not.toHaveBeenCalled();
+    expect(existsSync(join(directory, 'writer-dispatched.json'))).toBe(false);
+    expect(existsSync(join(directory, 'process.lock'))).toBe(false);
+  });
+
+  it('records budget exhaustion between the dispatch claim and spawn without releasing ownership', async () => {
+    const f = writerFixture();
+    const deadlineMs = Date.parse(f.startedAt) + WRITER_LIMITS.durationMs;
+    f.policy.expiresAt = new Date(deadlineMs + 60000).toISOString();
+    const spawnProcess = jest.fn();
+    f.supervise = options => {
+      jest.spyOn(Date, 'now').mockReturnValue(deadlineMs);
+      return superviseWriter({ ...options, platform: 'linux', spawnProcess });
+    };
+    await expect(runWriter(f, f.commandFile, {})).rejects.toThrow('writer_deadline_elapsed');
+    expect(spawnProcess).not.toHaveBeenCalled();
+    expect(readReceipt(join(directory, 'writer-dispatched.json')).spawnPrevented).toBe('writer_deadline_elapsed');
+    expect(existsSync(join(directory, 'process.lock'))).toBe(true);
+    expect(existsSync(join(directory, 'stop.json'))).toBe(false);
+  });
+
   it('retains the writer lock and withholds stop evidence after unreferencing an unverified child', async () => {
     const f = writerFixture();
     const child = childFixture();
@@ -484,6 +563,10 @@ describe('manual workflow safety contracts', () => {
     const childIndex = commands.indexOf('node scripts/run-trusted-integration.js');
     expect(writer.steps[childIndex].shell).toBe('node scripts/run-shared-redis-recovery.js supervise {0}');
     expect(writer.steps[childIndex - 1].uses.startsWith('actions/upload-artifact@')).toBe(true);
+    const uploadBudgetMs = writer.steps.slice(childIndex + 1)
+      .reduce((total, step) => total + step['timeout-minutes'] * 60000, 0);
+    expect(WRITER_LIMITS.durationMs + WRITER_LIMITS.stopMs + uploadBudgetMs)
+      .toBeLessThan(writer['timeout-minutes'] * 60000);
     const recovery = yaml.load(readFileSync(join(ROOT, '.github/workflows/redis-recovery.yml'), 'utf8')).jobs.recovery;
     expect(recovery['timeout-minutes']).toBe(10);
     const execute = recovery.steps.findIndex(step => step.run === 'node scripts/run-shared-redis-recovery.js recover');

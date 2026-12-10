@@ -105,6 +105,8 @@ jobs:
       - name: Run trusted integration tests
         id: writer
         # The custom shell validates this exact command and supervises its process group.
+        # Its deadline is 25 minutes from the authenticated job start, including all setup,
+        # leaving five minutes for shutdown and the two bounded evidence uploads.
         shell: node scripts/run-shared-redis-recovery.js supervise {0}
         env:
           GITHUB_TOKEN: ${{ github.token }}
