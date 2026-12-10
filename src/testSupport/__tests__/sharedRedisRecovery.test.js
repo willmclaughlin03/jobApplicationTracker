@@ -139,8 +139,40 @@ describe('shared Redis independent recovery', () => {
       const failed = expect(recovery.cleanup()).rejects.toThrow('target_mismatch');
       f.transport[field] = field === 'send' ? jest.fn() : PRIVATE;
       await failed;
+      expect(recovery.summary().failures).toEqual(['target_mismatch', 'cleanup_unverified']);
       expect(originalSend).not.toHaveBeenCalled();
       if (field === 'send') expect(f.transport.send).not.toHaveBeenCalled();
+      expect(f.values.size).toBe(4);
+    }
+  );
+
+  it.each(['url', 'token', 'send'].flatMap(
+    /** Exercise each target getter both before cleanup and in the deferred dispatch gap. */
+    (field) => [[field, false], [field, true]]
+  ))('settles a throwing %s getter with deferred inspection=%s',
+    /** A disposed adapter must expose only static failures and never restart cleanup. */
+    async (field, deferred) => {
+      const f = fixture();
+      const originalSend = f.transport.send;
+      const originalValue = f.transport[field];
+      const recovery = createSharedRedisRecovery(f.options);
+      let first;
+      if (deferred) first = recovery.cleanup();
+      Object.defineProperty(f.transport, field, { configurable: true,
+        /** Model disposed target configuration containing a private adapter error. */
+        get() { throw new Error(PRIVATE); },
+      });
+      first ??= recovery.cleanup();
+      await expect(first).rejects.toThrow('target_mismatch');
+      await expect(first).rejects.not.toThrow(PRIVATE);
+      expect(recovery.summary()).toMatchObject({ state: 'closed', verifiedSlots: 0,
+        failures: ['target_mismatch', 'cleanup_unverified'] });
+      expect(JSON.stringify(recovery.summary())).not.toContain(PRIVATE);
+      Object.defineProperty(f.transport, field, { value: originalValue, writable: true });
+      const second = recovery.cleanup();
+      expect(second).not.toBe(first);
+      await expect(second).rejects.toThrow('target_mismatch');
+      expect(originalSend).not.toHaveBeenCalled();
       expect(f.values.size).toBe(4);
     }
   );
@@ -167,6 +199,25 @@ describe('shared Redis independent recovery', () => {
       scope: 'namespace_cleanup_only', failures: ['unsettled_remote_outcome'] });
     expect(f.values.size).toBe(1);
   });
+
+  it.each(['target_mismatch', 'cleanup_time_bound'])('preserves prior ambiguity after pre-send %s',
+    /** Refusing a new request must never clear uncertainty inherited from the original writer. */
+    async (refusal) => {
+      const time = jest.spyOn(performance, 'now').mockReturnValue(1000);
+      const f = fixture();
+      const recovery = createSharedRedisRecovery({ ...f.options, remoteOutcome: 'ambiguous',
+        limits: { durationMs: 1000 } });
+      const failed = expect(recovery.cleanup()).rejects.toThrow(refusal);
+      if (refusal === 'target_mismatch') f.transport.url = PRIVATE;
+      else time.mockReturnValue(2000);
+      await failed;
+      expect(recovery.summary()).toMatchObject({ state: 'closed', verifiedSlots: 0,
+        failures: ['unsettled_remote_outcome', refusal, 'cleanup_unverified'] });
+      await expect(recovery.cleanup()).rejects.toThrow('unsettled_remote_outcome');
+      expect(f.transport.send).not.toHaveBeenCalled();
+      expect(f.values.size).toBe(4);
+    }
+  );
 
   /** A failed deletion never suppresses verification or subsequent slot batches. */
   it('attempts later batches and latches a provider command failure without its payload', async () => {
@@ -212,20 +263,49 @@ describe('shared Redis independent recovery', () => {
     }
   );
 
-  /** A lost acknowledgement cannot be cleared by subsequent successful EXISTS checks. */
-  it('retains rejected transport uncertainty after deletion succeeds', async () => {
-    const f = fixture();
-    f.transport.send.mockImplementationOnce(
-      /** Model successful remote deletion followed by a private transport exception. */
-      async ({ body }) => { execute(f.values, body); throw new Error(PRIVATE); }
-    );
-    const recovery = createSharedRedisRecovery(f.options);
-    await expect(recovery.cleanup()).rejects.toThrow('unsettled_remote_outcome');
-    expect(recovery.summary()).toMatchObject({ requests: 8, verifiedSlots: 128 });
-    expect(JSON.stringify(recovery.summary())).not.toContain(PRIVATE);
-    await expect(recovery.cleanup()).rejects.toThrow('unsettled_remote_outcome');
-    expect(f.transport.send).toHaveBeenCalledTimes(8);
-  });
+  it.each([false, 0, '', null, undefined, NaN, PRIVATE])('rejects an own error field %#',
+    /** Even a falsy error invalidates absence; other valid zero replies still count. */
+    async (error) => {
+      const f = fixture();
+      f.transport.send.mockImplementation(
+        /** Corrupt only the first EXISTS acknowledgement after applying real fixture commands. */
+        async ({ body }) => {
+          const replies = execute(f.values, body);
+          if (body[0][0] === 'exists' && body[0][1] === f.namespace.key(0)) {
+            replies[0] = { result: 0, error };
+          }
+          return replies;
+        }
+      );
+      const recovery = createSharedRedisRecovery(f.options);
+      await expect(recovery.cleanup()).rejects.toThrow('cleanup_unverified');
+      expect(recovery.summary()).toMatchObject({ state: 'closed', requests: 8, verifiedSlots: 127 });
+      expect(JSON.stringify(recovery.summary())).not.toContain(PRIVATE);
+    }
+  );
+
+  it.each([false, true])('retains transport uncertainty after deletion with async rejection=%s',
+    /** Once send is reached, both synchronous throws and rejected promises leave remote uncertainty. */
+    async (asyncRejection) => {
+      const f = fixture();
+      f.transport.send.mockImplementationOnce(
+        /** Model successful remote deletion followed by a private transport exception. */
+        ({ body }) => {
+          execute(f.values, body);
+          const error = new Error(PRIVATE);
+          if (asyncRejection) return Promise.reject(error);
+          throw error;
+        }
+      );
+      const recovery = createSharedRedisRecovery(f.options);
+      await expect(recovery.cleanup()).rejects.toThrow('unsettled_remote_outcome');
+      expect(recovery.summary()).toMatchObject({ requests: 8, verifiedSlots: 128,
+        failures: ['unsettled_remote_outcome', 'cleanup_unverified'] });
+      expect(JSON.stringify(recovery.summary())).not.toContain(PRIVATE);
+      await expect(recovery.cleanup()).rejects.toThrow('unsettled_remote_outcome');
+      expect(f.transport.send).toHaveBeenCalledTimes(8);
+    }
+  );
 
   /** Ignoring AbortSignal must neither hang recovery nor leave its timers running. */
   it('bounds never-settling transports and consumes no retry allowance', async () => {
@@ -249,7 +329,7 @@ describe('shared Redis independent recovery', () => {
   });
 
   /** Expiring the whole cleanup budget prevents remaining commands from starting. */
-  it('uses the monotonic deadline and rejects a final response at the deadline', async () => {
+  it('uses the monotonic deadline to stop later batches', async () => {
     const time = jest.spyOn(performance, 'now').mockReturnValue(1000);
     const wall = jest.spyOn(Date, 'now').mockReturnValue(1000);
     const f = fixture();
@@ -266,6 +346,72 @@ describe('shared Redis independent recovery', () => {
     expect(f.transport.send).toHaveBeenCalledTimes(2);
     expect(recovery.summary().verifiedSlots).toBe(32);
   });
+
+  /** A scheduling delay must not start a destructive request after the overall deadline. */
+  it('checks the deadline again immediately before sending', async () => {
+    const time = jest.spyOn(performance, 'now').mockReturnValue(1000);
+    const f = fixture();
+    const recovery = createSharedRedisRecovery({ ...f.options, limits: { durationMs: 1000 } });
+    const failed = expect(recovery.cleanup()).rejects.toThrow('cleanup_time_bound');
+    time.mockReturnValue(2000);
+    await failed;
+    expect(f.transport.send).not.toHaveBeenCalled();
+    expect(recovery.summary()).toMatchObject({ state: 'closed', verifiedSlots: 0,
+      failures: ['cleanup_time_bound', 'cleanup_unverified'] });
+    expect(f.values.size).toBe(4);
+  });
+
+  /** Deferred dispatch gets only the remaining budget, even if its adapter ignores abort. */
+  it('caps the request timeout by the remaining time at dispatch', async () => {
+    jest.useFakeTimers();
+    const time = jest.spyOn(performance, 'now').mockReturnValue(1000);
+    const f = fixture();
+    f.transport.send.mockImplementation(
+      /** Keep the synthetic request pending until its locally enforced timeout. */
+      () => new Promise(/** Deliberately leave this transport unacknowledged. */ () => {})
+    );
+    const recovery = createSharedRedisRecovery({ ...f.options,
+      limits: { durationMs: 1000, requestTimeoutMs: 1000 } });
+    const failed = expect(recovery.cleanup()).rejects.toThrow('cleanup_time_bound');
+    time.mockReturnValue(1950);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(f.transport.send).toHaveBeenCalledTimes(1);
+    const signal = f.transport.send.mock.calls[0][0].signal;
+    await jest.advanceTimersByTimeAsync(49);
+    expect(signal.aborted).toBe(false);
+    time.mockReturnValue(2000);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(signal.aborted).toBe(true);
+    await failed;
+    expect(f.transport.send).toHaveBeenCalledTimes(1);
+    expect(recovery.summary().failures).toEqual([
+      'unsettled_remote_outcome', 'cleanup_unverified', 'cleanup_time_bound',
+    ]);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it.each([1999, 2000])('checks the final EXISTS reply at monotonic time %s',
+    /** All requests finish; only the last reply's arrival time changes across cases. */
+    async (replyTime) => {
+      const time = jest.spyOn(performance, 'now').mockReturnValue(1000);
+      const f = fixture();
+      f.transport.send.mockImplementation(
+        /** Advance the clock only on the eighth and final request. */
+        async ({ body }) => {
+          if (f.transport.send.mock.calls.length === 8) {
+            expect(body[0][0]).toBe('exists');
+            time.mockReturnValue(replyTime);
+          }
+          return execute(f.values, body);
+        }
+      );
+      const recovery = createSharedRedisRecovery({ ...f.options, limits: { durationMs: 1000 } });
+      if (replyTime < 2000) await expect(recovery.cleanup()).resolves.toMatchObject({ failures: [] });
+      else await expect(recovery.cleanup()).rejects.toThrow('cleanup_time_bound');
+      expect(f.transport.send).toHaveBeenCalledTimes(8);
+      expect(recovery.summary()).toMatchObject({ state: 'closed', requests: 8, verifiedSlots: 128 });
+    }
+  );
 
   /** A terminated JS writer loses its registry; another realm can still recover its slots. */
   it('recovers an acknowledged write after terminating the original worker', async () => {

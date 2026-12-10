@@ -98,7 +98,11 @@ function createSharedRedisRecovery({ runId, suite, url, token, transport,
 
   /** Detect replacement of the selected target or adapter before each actual dispatch. */
   function targetMatches() {
-    return transport.url === url && transport.token === token && transport.send === selectedSend;
+    try {
+      return transport.url === url && transport.token === token && transport.send === selectedSend;
+    } catch {
+      return false;
+    }
   }
 
   /** Report absence only for checked slots; never imply the original run passed. */
@@ -111,36 +115,44 @@ function createSharedRedisRecovery({ runId, suite, url, token, transport,
    * Bound even a transport that ignores abort, without retrying or exposing its error.
    * Late settlement stays handled but cannot convert an ambiguous result to success.
    */
-  async function dispatch(body, timeoutMs) {
+  async function dispatch(body, deadline) {
     const controller = new AbortController();
     let timer;
-    const timeout = new Promise(
-      /** End this local wait and signal cancellation; remote settlement remains unknown. */
-      (_, reject) => {
-        timer = setTimeout(
-          /** Abort with a static reason rather than retaining any provider exception. */
-          () => {
-            const error = recoveryError('request_timeout');
-            controller.abort(error);
-            reject(error);
-          }, timeoutMs
-        );
-      }
-    );
+    let sendReached = false;
     try {
-      return await Promise.race([
-        Promise.resolve().then(
-          /** Start only the fixed pipeline through the previously bound target transport. */
-          () => {
-            if (!targetMatches()) {
-              failures.add('target_mismatch');
-              throw recoveryError('target_mismatch');
-            }
-            return send({ path: ['pipeline'], body, signal: controller.signal });
+      return await Promise.resolve().then(
+        /** Recheck target and absolute deadline after scheduling, immediately before I/O. */
+        () => {
+          if (!targetMatches()) {
+            failures.add('target_mismatch');
+            throw recoveryError('target_mismatch');
           }
-        ),
-        timeout,
-      ]);
+          const remainingMs = deadline - performance.now();
+          if (remainingMs <= 0) {
+            failures.add('cleanup_time_bound');
+            throw recoveryError('cleanup_time_bound');
+          }
+          const timeout = new Promise(
+            /** Bound this request by the remaining cleanup budget, even without adapter cooperation. */
+            (_, reject) => {
+              timer = setTimeout(
+                /** Abort with a static reason rather than retaining any provider exception. */
+                () => {
+                  const error = recoveryError('request_timeout');
+                  controller.abort(error);
+                  reject(error);
+                }, Math.min(bounds.requestTimeoutMs, remainingMs)
+              );
+            }
+          );
+          sendReached = true;
+          return Promise.race([send({ path: ['pipeline'], body, signal: controller.signal }), timeout]);
+        }
+      );
+    } catch (error) {
+      // Only an invoked transport can introduce new remote uncertainty; retain prior ambiguity.
+      if (sendReached) failures.add('unsettled_remote_outcome');
+      throw error;
     } finally {
       clearTimeout(timer);
     }
@@ -168,20 +180,19 @@ function createSharedRedisRecovery({ runId, suite, url, token, transport,
         }
         requests++;
         try {
-          const replies = await dispatch(body, Math.min(bounds.requestTimeoutMs, remainingMs));
+          const replies = await dispatch(body, deadline);
           if (!Array.isArray(replies) || replies.length !== body.length) {
             failures.add('invalid_response');
             continue;
           }
           for (const reply of replies) {
-            if (!reply || typeof reply !== 'object' || Array.isArray(reply) || reply.error
+            if (!reply || typeof reply !== 'object' || Array.isArray(reply) || Object.hasOwn(reply, 'error')
               || !Object.hasOwn(reply, 'result')
               || (command === 'exists' ? reply.result !== 0 : ![0, 1].includes(reply.result))) {
               failures.add('cleanup_unverified');
             } else if (command === 'exists') verifiedSlots++;
           }
         } catch {
-          failures.add('unsettled_remote_outcome');
           failures.add('cleanup_unverified');
         }
       }
@@ -193,8 +204,11 @@ function createSharedRedisRecovery({ runId, suite, url, token, transport,
     return summary();
   }
 
-  /** Repeated/concurrent cleanup callers share one attempt and its latched outcome. */
+  /** Share the active attempt; repeat its static outcome after closure without retrying I/O. */
   function cleanup() {
+    if (state === 'closed') {
+      return failures.size ? Promise.reject(recoveryError([...failures].join(', '))) : Promise.resolve(summary());
+    }
     cleanupPromise ??= finishCleanup();
     return cleanupPromise;
   }

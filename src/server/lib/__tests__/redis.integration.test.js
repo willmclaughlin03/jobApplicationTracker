@@ -53,6 +53,9 @@ const SKIP_INTEGRATION =
     !process.env.UPSTASH_REDIS_REST_TOKEN;
 
 const describeIntegration = SKIP_INTEGRATION ? describe.skip : describe;
+// Recovery slots do not send original bytes: report these provider cases as skipped.
+const describeOriginalKeyBytes = mockSharedRedis.summary().originalKeyBytes === 'preserved'
+    ? describe : describe.skip;
 const redisTestRunId = process.env.INTEGRATION_TEST_RUN_ID
     ? `${process.env.INTEGRATION_TEST_RUN_ID}:${randomUUID()}`
     : randomUUID();
@@ -353,7 +356,7 @@ describeIntegration('redis.js — integration (real Upstash)', () => {
     // Malicious input resilience
     // ===================================================================
 
-    describe('malicious input resilience', () => {
+    describeOriginalKeyBytes('original key bytes at the provider (not covered in recovery slot mode)', () => {
         it('handles SQL-injection-style keys without crashing', async () => {
             const client = await redis.getRedisClient();
             expect(client).not.toBeNull();
