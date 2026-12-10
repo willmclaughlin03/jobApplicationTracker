@@ -52,6 +52,13 @@ function absentGroup() {
   const error = new Error('synthetic process absent'); error.code = 'ESRCH'; throw error;
 }
 
+/** Kill a recorded fixture PID or owned process group during cleanup, tolerating already-absent processes. */
+function killFixtureProcess(pid) {
+  if (!Number.isSafeInteger(pid) || Math.abs(pid) <= 1) return;
+  try { process.kill(pid, 'SIGKILL'); }
+  catch (error) { if (error.code !== 'ESRCH') throw error; }
+}
+
 /** Build private synthetic approval, authentic-looking mock metadata and safe versioned receipts. */
 function recoveryFixture() {
   const sourceSha = 'a'.repeat(40);
@@ -292,6 +299,49 @@ describe('shared Redis writer supervisor and local exclusion', () => {
     });
     expect(result).toMatchObject({ writerStopped: true, cancelled: false, exitCode: 0 });
   });
+
+  (process.platform === 'linux' ? it : it.skip).each(['leader-exit', 'timeout'])(
+    'removes a native long-lived descendant after %s', async mode => {
+      const pidFile = join(directory, 'descendant.pid');
+      const descendantCode = `
+        require('node:fs').writeFileSync(process.argv[1], String(process.pid), { flag: 'wx' });
+        /** Keep this synthetic writer alive until the supervisor terminates its inherited group. */
+        setInterval(() => {}, 1000);
+        process.send('ready');
+      `;
+      const leaderCode = `
+        const { spawn } = require('node:child_process');
+        const descendant = spawn(process.execPath, ['-e', ${JSON.stringify(descendantCode)}, process.argv[1]], {
+          stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
+        });
+        /** Exit only after the descendant records its PID; timeout mode keeps both processes alive. */
+        descendant.once('message', () => {
+          if (process.argv[2] === 'leader-exit') process.exit(0);
+        });
+      `;
+      let leader;
+      try {
+        const result = await superviseWriter({ policy: writerPolicy(), env: {}, durationMs: 2000,
+          /** Substitute synthetic code while preserving the supervisor's real detached group and pipes. */
+          spawnProcess: (_command, _args, options) => {
+            leader = spawn(process.execPath, ['-e', leaderCode, pidFile, mode], options);
+            return leader;
+          },
+        });
+        const descendantPid = Number(readFileSync(pidFile, 'utf8'));
+        expect(Number.isSafeInteger(descendantPid)).toBe(true);
+        expect(descendantPid).toBeGreaterThan(1);
+        expect(result).toMatchObject({ writerStopped: true, cancelled: true,
+          exitCode: mode === 'leader-exit' ? 0 : null });
+        expect(() => process.kill(descendantPid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
+      } finally {
+        // Read the recorded PID even when supervision/assertions fail, and clean only this fixture's processes.
+        const descendantPid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : null;
+        try { killFixtureProcess(-leader?.pid); }
+        finally { killFixtureProcess(descendantPid); }
+      }
+    }, 15000
+  );
 });
 
 describe('durable claims and refusal before Redis I/O', () => {
