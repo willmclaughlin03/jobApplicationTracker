@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      actions: read
     environment:
       name: integration-test
       deployment: false
@@ -81,8 +82,35 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run trusted integration tests
+      - name: Prepare the versioned writer receipt
         env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHARED_REDIS_RECOVERY_POLICY: ${{ secrets.SHARED_REDIS_RECOVERY_POLICY }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+        run: node scripts/run-shared-redis-recovery.js prepare-writer
+
+      - name: Persist identity before starting any writers
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 2
+        with:
+          name: shared-redis-writer-v1-${{ github.run_id }}-${{ github.run_attempt }}-start
+          path: .tmp/shared-redis-recovery/start.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: false
+          include-hidden-files: true
+
+      - name: Run trusted integration tests
+        id: writer
+        # The custom shell validates this exact command and supervises its process group.
+        # Its deadline is 25 minutes from the authenticated job start, including all setup,
+        # leaving five minutes for shutdown and the two bounded evidence uploads.
+        shell: node scripts/run-shared-redis-recovery.js supervise {0}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SHARED_REDIS_RECOVERY_POLICY: ${{ secrets.SHARED_REDIS_RECOVERY_POLICY }}
           TEST_SUPABASE_URL: ${{ secrets.TEST_SUPABASE_URL }}
           TEST_SUPABASE_ANON_KEY: ${{ secrets.TEST_SUPABASE_ANON_KEY }}
           TEST_SUPABASE_SERVICE_KEY: ${{ secrets.TEST_SUPABASE_SERVICE_KEY }}
@@ -94,3 +122,29 @@ jobs:
           UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
           SUPABASE_TEST_PROJECT_REF: ${{ secrets.SUPABASE_TEST_PROJECT_REF }}
         run: node scripts/run-trusted-integration.js
+
+      - name: Retain independently observed writer stop
+        if: ${{ always() && steps.writer.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 2
+        with:
+          name: shared-redis-writer-v1-${{ github.run_id }}-${{ github.run_attempt }}-stop
+          path: .tmp/shared-redis-recovery/stop.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: false
+          include-hidden-files: true
+
+      - name: Retain numeric test totals only
+        if: ${{ always() && steps.writer.outcome != 'skipped' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        timeout-minutes: 2
+        with:
+          name: shared-redis-test-counts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .tmp/shared-redis-recovery/test-counts.json
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          overwrite: false
+          include-hidden-files: true
