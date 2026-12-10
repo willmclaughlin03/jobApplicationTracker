@@ -28,6 +28,9 @@ const {
   TEST_SUPABASE_ENV_NAMES,
   resolveDestructiveIntegrationEnvironment,
 } = require('../../../testSupport/integrationEnvironment.js');
+const {
+  cleanupJobsStorageDegradation,
+} = require('../../../testSupport/jobsStorageDegradationCleanup.js');
 
 const TEST_URL = process.env[TEST_SUPABASE_ENV_NAMES.url];
 const TEST_SERVICE_KEY = process.env[TEST_SUPABASE_ENV_NAMES.serviceKey];
@@ -479,32 +482,12 @@ describeOrSkip('Suite F - Jobs Premium restore integration', () => {
     await ensureJobsPremiumRestoreMigrationsApplied();
   });
 
+  /** Attempt all recorded Suite F fixtures before reporting sanitized failures. */
   afterAll(async () => {
-    if (!serviceClient) return;
-
-    const userIds = [...cleanupUserIds];
-
-    if (userIds.length > 0) {
-      const { error: jobsError } = await serviceClient.from('jobs').delete().in('user_id', userIds);
-      if (jobsError) throw jobsError;
-
-      const { error: subscriptionsError } = await serviceClient
-        .from('billing_subscriptions')
-        .delete()
-        .in('user_id', userIds);
-      if (subscriptionsError) throw subscriptionsError;
-
-      const { error: customersError } = await serviceClient
-        .from('billing_customers')
-        .delete()
-        .in('user_id', userIds);
-      if (customersError) throw customersError;
-    }
-
-    for (const userId of userIds) {
-      const { error: deleteUserError } = await serviceClient.auth.admin.deleteUser(userId);
-      if (deleteUserError) throw deleteUserError;
-    }
+    await cleanupJobsStorageDegradation(serviceClient, cleanupUserIds, {
+      suiteLabel: 'Suite F',
+      includeBilling: true,
+    });
   });
 
   test('F1: Premium restore migrations remove the stale overload and keep the RPC service-role only', async () => {

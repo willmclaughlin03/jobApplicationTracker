@@ -21,6 +21,9 @@ const {
   TEST_SUPABASE_ENV_NAMES,
   resolveDestructiveIntegrationEnvironment,
 } = require('../../../testSupport/integrationEnvironment.js');
+const {
+  cleanupJobsStorageDegradation,
+} = require('../../../testSupport/jobsStorageDegradationCleanup.js');
 
 const TEST_URL = process.env[TEST_SUPABASE_ENV_NAMES.url];
 const TEST_SERVICE_KEY = process.env[TEST_SUPABASE_ENV_NAMES.serviceKey];
@@ -394,19 +397,12 @@ describeOrSkip('Suite I - Jobs storage-count RPC integration', () => {
     await ensureJobsStorageCountsMigrationsApplied();
   });
 
+  /** Attempt Suite I's recorded jobs and Auth users without touching billing rows. */
   afterAll(async () => {
-    if (!serviceClient) return;
-
-    const userIds = [...cleanupUserIds];
-    if (userIds.length > 0) {
-      const { error: jobsError } = await serviceClient.from('jobs').delete().in('user_id', userIds);
-      if (jobsError) throw jobsError;
-
-      for (const userId of userIds) {
-        const { error: deleteUserError } = await serviceClient.auth.admin.deleteUser(userId);
-        if (deleteUserError) throw deleteUserError;
-      }
-    }
+    await cleanupJobsStorageDegradation(serviceClient, cleanupUserIds, {
+      suiteLabel: 'Suite I',
+      includeBilling: false,
+    });
   });
 
   test('I1: storage-count migration file exists and RPC remains service-role only', async () => {
