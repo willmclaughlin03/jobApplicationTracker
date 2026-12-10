@@ -45,7 +45,8 @@ function positiveInteger(value, ceiling) {
  * Trusted GitHub runs reserve reconstructable slots instead of sending logical
  * key text. Local runs retain opaque-key transport coverage and random owners.
  * Slot mode preserves key equality and window separation, not provider handling
- * of unusual original key bytes. Recovery needs a separately approved adapter.
+ * of unusual original key bytes; summary().originalKeyBytes reports this gap so
+ * provider byte tests can skip slot mode. Recovery needs a separately approved adapter.
  */
 function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token, limits = {} }) {
   const bounds = { ...SHARED_REDIS_LIMITS };
@@ -302,6 +303,7 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
   /** Return counts and static state only; never disclose keys or client configuration. */
   function summary() {
     return { state, requests, commands, ownedKeys: owned.size, bodyBytes, cleanupRequests,
+      originalKeyBytes: recovery ? 'not_covered' : 'preserved',
       failures: [...failures] };
   }
 

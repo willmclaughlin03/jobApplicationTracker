@@ -1,6 +1,9 @@
 const { Redis } = require('@upstash/redis');
 const { Ratelimit } = require('@upstash/ratelimit');
 const { performance } = require('node:perf_hooks');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
+const { runInNewContext } = require('node:vm');
 const { createSharedRedisIntegration, SHARED_REDIS_LIMITS } = require('../sharedRedisIntegration.js');
 const { exerciseExpiringRedisTestKey } = require('../redisTestKey.js');
 const { createSharedRedisRecovery } = require('../sharedRedisRecovery.js');
@@ -188,6 +191,71 @@ describe('shared Redis integration boundary', () => {
     await owner.cleanup();
     expect(values.size).toBe(0);
   });
+
+  it.each([false, true])('reports original-key byte coverage with trusted slots=%s',
+    /** Compare actual SDK wire keys for NUL, Unicode and malicious-looking payloads. */
+    async (trusted) => {
+      const owner = trusted ? trustedScope().owner : scope();
+      const redis = client(owner);
+      const keys = ['key\0with\0nulls', 'unicode-\u30ad\u30fc-\ud83d\udd11', "key:'; DROP TABLE users; --"];
+      for (const key of keys) await redis.set(key, 'value', { ex: 60 });
+      const sent = allCommands();
+      expect(owner.summary().originalKeyBytes).toBe(trusted ? 'not_covered' : 'preserved');
+      for (const [index, key] of keys.entries()) {
+        if (trusted) expect(sent[index][1]).toMatch(new RegExp(`:redis:${index}$`));
+        else expect(sent[index][1].endsWith(key)).toBe(true);
+      }
+      await owner.cleanup();
+      expect(values.size).toBe(0);
+    }
+  );
+
+  it.each([false, true])('registers provider byte tests as skipped only with trusted slots=%s',
+    /** Inspect the real suite registration offline without executing any provider test body. */
+    (trusted) => {
+      const owner = trusted ? trustedScope().owner : scope();
+      const registered = [];
+      let skipped = false;
+      /** Register nested suite declarations, retaining their current skip status. */
+      function registerGroup(_name, register) { register(); }
+      /** Model Jest's skipped groups so assertions cover actual test reporting. */
+      registerGroup.skip = (_name, register) => {
+        const previous = skipped;
+        skipped = true;
+        try { register(); } finally { skipped = previous; }
+      };
+      const source = readFileSync(path.resolve(__dirname, '../../server/lib/__tests__/redis.integration.test.js'), 'utf8');
+      runInNewContext(source, {
+        /** Supply only suite registration dependencies; no application module is loaded. */
+        require(name) {
+          if (name === 'node:crypto') return require(name);
+          if (name.endsWith('/sharedRedisIntegration.js')) {
+            return {
+              /** Return the synthetic owner whose physical-key mode is under test. */
+              createSharedRedisIntegration() { return owner; },
+            };
+          }
+          if (name.endsWith('/redisTestKey.js')) return {};
+          throw new Error('Unexpected suite registration dependency');
+        },
+        process: { env: { UPSTASH_REDIS_REST_URL: TARGET.url, UPSTASH_REDIS_REST_TOKEN: TARGET.token } },
+        jest: { mock: jest.fn() }, describe: registerGroup,
+        /** Record declarations only, keeping provider work entirely unexecuted. */
+        it(name) { registered.push({ name, skipped }); },
+        beforeEach: jest.fn(), afterEach: jest.fn(), afterAll: jest.fn(),
+      });
+      const names = ['handles SQL-injection-style keys without crashing',
+        'handles keys with null bytes', 'handles unicode keys'];
+      expect(registered.filter(
+        /** Select exactly the three cases that claim provider handling of original bytes. */
+        ({ name }) => names.includes(name)
+      )).toEqual(names.map(
+        /** Trusted runs must report each case as skipped, while local opaque mode keeps it active. */
+        (name) => ({ name, skipped: trusted })
+      ));
+      expect(wire).toHaveLength(0);
+    }
+  );
 
   /** A second trusted owner cannot recycle live or previously cleaned slots. */
   it('refuses duplicate trusted ownership even after module reset and cleanup', async () => {
