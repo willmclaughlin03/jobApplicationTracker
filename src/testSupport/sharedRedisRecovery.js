@@ -118,6 +118,7 @@ function createSharedRedisRecovery({ runId, suite, url, token, transport,
   async function dispatch(body, deadline) {
     const controller = new AbortController();
     let timer;
+    let sendReached = false;
     try {
       return await Promise.resolve().then(
         /** Recheck target and absolute deadline after scheduling, immediately before I/O. */
@@ -144,9 +145,14 @@ function createSharedRedisRecovery({ runId, suite, url, token, transport,
               );
             }
           );
+          sendReached = true;
           return Promise.race([send({ path: ['pipeline'], body, signal: controller.signal }), timeout]);
         }
       );
+    } catch (error) {
+      // Only an invoked transport can introduce new remote uncertainty; retain prior ambiguity.
+      if (sendReached) failures.add('unsettled_remote_outcome');
+      throw error;
     } finally {
       clearTimeout(timer);
     }
@@ -187,7 +193,6 @@ function createSharedRedisRecovery({ runId, suite, url, token, transport,
             } else if (command === 'exists') verifiedSlots++;
           }
         } catch {
-          failures.add('unsettled_remote_outcome');
           failures.add('cleanup_unverified');
         }
       }
