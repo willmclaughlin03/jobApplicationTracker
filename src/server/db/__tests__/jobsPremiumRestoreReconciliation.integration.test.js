@@ -30,6 +30,9 @@ const {
   TEST_SUPABASE_ENV_NAMES,
   resolveDescribeOrSkip,
 } = require('../../../testSupport/integrationEnvironment.js');
+const {
+  cleanupJobsStorageDegradation,
+} = require('../../../testSupport/jobsStorageDegradationCleanup.js');
 
 const TEST_URL = process.env[TEST_SUPABASE_ENV_NAMES.url];
 const TEST_SERVICE_KEY = process.env[TEST_SUPABASE_ENV_NAMES.serviceKey];
@@ -412,31 +415,12 @@ describeOrSkip('Suite L - Premium restore migration reconciliation integration',
     await ensurePrerequisiteMigrationsApplied();
   });
 
+  /** Attempt all recorded Suite L fixtures before reporting sanitized failures. */
   afterAll(async () => {
-    if (!serviceClient) return;
-
-    const userIds = [...cleanupUserIds];
-    if (userIds.length > 0) {
-      const jobsResult = await serviceClient.from('jobs').delete().in('user_id', userIds);
-      if (jobsResult.error) throw jobsResult.error;
-
-      const subscriptionsResult = await serviceClient
-        .from('billing_subscriptions')
-        .delete()
-        .in('user_id', userIds);
-      if (subscriptionsResult.error) throw subscriptionsResult.error;
-
-      const customersResult = await serviceClient
-        .from('billing_customers')
-        .delete()
-        .in('user_id', userIds);
-      if (customersResult.error) throw customersResult.error;
-    }
-
-    for (const userId of userIds) {
-      const { error } = await serviceClient.auth.admin.deleteUser(userId);
-      if (error) throw error;
-    }
+    await cleanupJobsStorageDegradation(serviceClient, cleanupUserIds, {
+      suiteLabel: 'Suite L',
+      includeBilling: true,
+    });
   });
 
   test('L1: migration 028 upgrades a legacy-only restore signature atomically', async () => {
