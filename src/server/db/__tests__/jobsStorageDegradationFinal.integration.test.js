@@ -19,6 +19,9 @@ import {
   LOCKED_BULK_DELETE_ROW_LIMIT,
 } from '../../../shared/constants/storage.js';
 import { STORAGE_CREATE_ERROR_CODES, STORAGE_STATUSES } from '../../../shared/constants/billing.js';
+const {
+  cleanupJobsStorageDegradation,
+} = require('../../../testSupport/jobsStorageDegradationCleanup.js');
 
 const MIGRATIONS_DIR = join(process.cwd(), 'migrations');
 const FREE_ACCESS_MIGRATION_PATH = join(
@@ -648,32 +651,9 @@ describeOrSkip('Suite H - Final paid-to-free storage degradation integration', (
     ({ getJobsCsvExportForUser } = await import('../../services/jobExportService.js'));
   });
 
+  /** Attempt every recorded fixture cleanup before reporting sanitized failures. */
   afterAll(async () => {
-    if (!serviceClient) return;
-
-    const userIds = [...cleanupUserIds];
-
-    if (userIds.length > 0) {
-      const jobsResult = await serviceClient.from('jobs').delete().in('user_id', userIds);
-      if (jobsResult.error) throw jobsResult.error;
-
-      const subscriptionsResult = await serviceClient
-        .from('billing_subscriptions')
-        .delete()
-        .in('user_id', userIds);
-      if (subscriptionsResult.error) throw subscriptionsResult.error;
-
-      const customersResult = await serviceClient
-        .from('billing_customers')
-        .delete()
-        .in('user_id', userIds);
-      if (customersResult.error) throw customersResult.error;
-    }
-
-    for (const userId of userIds) {
-      const { error } = await serviceClient.auth.admin.deleteUser(userId);
-      if (error) throw error;
-    }
+    await cleanupJobsStorageDegradation(serviceClient, cleanupUserIds);
   });
 
   test('H1: final jobs storage migration fixtures exist', () => {

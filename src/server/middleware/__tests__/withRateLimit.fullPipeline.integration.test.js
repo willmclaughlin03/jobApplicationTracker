@@ -50,6 +50,19 @@ const {
 const {
     runIntegrationCleanup,
 } = require('../../../testSupport/integrationCleanup.js');
+const { createSharedRedisIntegration } = require('../../../testSupport/sharedRedisIntegration.js');
+const mockSharedRedis = createSharedRedisIntegration({
+    runId: process.env.INTEGRATION_TEST_RUN_ID,
+    suite: 'full-pipeline',
+    url: process.env.UPSTASH_REDIS_REST_URL,
+    token: process.env.UPSTASH_REDIS_REST_TOKEN,
+});
+
+/** Keep the real SDK while guarding every local and Vercel-mode client instance. */
+jest.mock('@upstash/redis', () => {
+    const actual = jest.requireActual('@upstash/redis');
+    return { ...actual, Redis: mockSharedRedis.wrapRedis(actual.Redis) };
+});
 
 const originalCsrfSecret = process.env.CSRF_SECRET;
 const originalSupabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -207,8 +220,13 @@ describeIntegration('withRateLimit — full pipeline integration (real Upstash)'
         mockCreateApiRouteClient.mockReturnValue(mockSupabaseClient);
     });
 
+    /** Attempt owned Redis cleanup and remaining teardown regardless of failures. */
     afterAll(async () => {
-        const cleanupSteps = [];
+        const cleanupSteps = [{
+            label: 'full-pipeline owned Redis keys',
+            /** Close dispatch and delete/verify only keys recorded by this suite. */
+            cleanup: () => mockSharedRedis.cleanup(),
+        }];
         if (!SKIP_INTEGRATION && testUserId) {
             const supabase = createClient(
                 TEST_URL,
@@ -227,7 +245,7 @@ describeIntegration('withRateLimit — full pipeline integration (real Upstash)'
         }
 
         await runIntegrationCleanup(cleanupSteps);
-    });
+    }, 45000);
 
     // ===================================================================
     // Full pipeline: auth → CSRF → real rate limit → handler
