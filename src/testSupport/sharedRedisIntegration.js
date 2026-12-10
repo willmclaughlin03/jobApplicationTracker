@@ -1,5 +1,6 @@
 const { createHash, randomUUID } = require('node:crypto');
 const { performance } = require('node:perf_hooks');
+const { claimSharedRedisRecoveryNamespace, SHARED_REDIS_RECOVERY_LIMITS } = require('./sharedRedisRecovery.js');
 
 // Reviewed @upstash/ratelimit 2.0.8 single-region fixedWindow.limit script.
 // It touches KEYS[1], optionally reads KEYS[2], increments once and sets the
@@ -8,7 +9,7 @@ const FIXED_WINDOW_SHA = '472e55443b62f60d0991028456c57815a387066d';
 const SHARED_REDIS_LIMITS = Object.freeze({
   requests: 500,
   commands: 512,
-  keys: 128,
+  keys: SHARED_REDIS_RECOVERY_LIMITS.keys,
   keyBytes: 16384,
   ownedKeyBytes: 32768,
   valueBytes: 1024,
@@ -41,6 +42,10 @@ function positiveInteger(value, ceiling) {
  * @returns {object} wrapRedis, cleanup and names/counts-only summary methods
  * Side effects: later SDK calls write exclusively namespaced keys; cleanup
  * attempts exact-key DEL/EXISTS. No command is sent by creating this scope.
+ * Trusted GitHub runs reserve reconstructable slots instead of sending logical
+ * key text. Local runs retain opaque-key transport coverage and random owners.
+ * Slot mode preserves key equality and window separation, not provider handling
+ * of unusual original key bytes. Recovery needs a separately approved adapter.
  */
 function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token, limits = {} }) {
   const bounds = { ...SHARED_REDIS_LIMITS };
@@ -54,6 +59,10 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
     && typeof suite === 'string' && /^[a-z-]{1,48}$/.test(suite)
     && typeof url === 'string' && url.length > 0 && typeof token === 'string' && token.length > 0;
   const prefix = configured ? `integration-test:${runId}:${suite}:${randomUUID()}:` : '';
+  const recovery = configured && runId.startsWith('github-')
+    ? claimSharedRedisRecoveryNamespace({ runId, suite }) : null;
+  const logicalSlots = new Map();
+  let logicalOwnedBytes = 0;
   const owned = new Set();
   const submissions = new Set();
   const pending = new Set();
@@ -74,17 +83,30 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
     throw safeError(code);
   }
 
-  /** Prefix opaque keys without altering payloads, and stage ownership before I/O. */
-  function ownKey(key, staged) {
+  /** Stage stable trusted slots or opaque local keys; commit ownership only before I/O. */
+  function ownKey(key, staged, stagedSlots) {
     if (typeof key !== 'string' || key.length === 0) refuse('invalid_key');
-    const namespaced = prefix + key;
-    if (Buffer.byteLength(namespaced) > bounds.keyBytes) refuse('key_bound');
+    const bytes = Buffer.byteLength(key) + (recovery?.prefixBytes ?? Buffer.byteLength(prefix));
+    if (bytes > bounds.keyBytes) refuse('key_bound');
+    let namespaced;
+    if (recovery) {
+      let slot = logicalSlots.get(key) ?? stagedSlots.keys.get(key);
+      if (slot === undefined) {
+        slot = logicalSlots.size + stagedSlots.keys.size;
+        if (slot >= bounds.keys || logicalOwnedBytes + stagedSlots.bytes + bytes > bounds.ownedKeyBytes) {
+          refuse('resource_bound');
+        }
+        stagedSlots.keys.set(key, slot);
+        stagedSlots.bytes += bytes;
+      }
+      namespaced = recovery.key(slot);
+    } else namespaced = prefix + key;
     staged.add(namespaced);
     return namespaced;
   }
 
   /** Validate each serialized command completely before allowing its whole batch. */
-  function rewrite(command, staged) {
+  function rewrite(command, staged, stagedSlots) {
     if (!Array.isArray(command) || typeof command[0] !== 'string') refuse('invalid_command');
     const copy = [...command];
     const name = copy[0].toLowerCase();
@@ -93,14 +115,14 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
     if (['get', 'del', 'exists'].includes(name)) {
       if (copy.length < 2 || copy.length > bounds.batchCommands + 1
         || (name === 'get' && copy.length !== 2)) refuse('invalid_command');
-      for (let index = 1; index < copy.length; index++) copy[index] = ownKey(copy[index], staged);
+      for (let index = 1; index < copy.length; index++) copy[index] = ownKey(copy[index], staged, stagedSlots);
       return copy;
     }
     if (name === 'set') {
       if (copy.length !== 5 || copy[3] !== 'ex' || !positiveInteger(copy[4], 60)
         || !['string', 'number', 'boolean'].includes(typeof copy[2])
         || Buffer.byteLength(String(copy[2])) > bounds.valueBytes) refuse('invalid_set');
-      copy[1] = ownKey(copy[1], staged);
+      copy[1] = ownKey(copy[1], staged, stagedSlots);
       return copy;
     }
     if (name === 'eval' || name === 'evalsha') {
@@ -116,7 +138,7 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
         || !/^rl:(free|paid|admin):[a-z_]+:(hourly|daily):/.test(copy[3])) {
         refuse('invalid_script_arguments');
       }
-      copy[3] = ownKey(copy[3], staged);
+      copy[3] = ownKey(copy[3], staged, stagedSlots);
       return copy;
     }
     return refuse('unsupported_command');
@@ -179,11 +201,12 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
     const batch = batched ? req.body : [req.body];
     if (batch.length === 0 || batch.length > bounds.batchCommands) refuse('batch_bound');
     const staged = new Set();
+    const stagedSlots = { keys: new Map(), bytes: 0 };
     let minimumBytes = batched ? batch.length + 1 : 0; // Batch brackets and commas.
     const rewritten = batch.map(
       /** Validate into a temporary set; a rejected batch never records or sends keys. */
       (command) => {
-        const copy = rewrite(command, staged);
+        const copy = rewrite(command, staged, stagedSlots);
         minimumBytes += copy.length + 1; // Command brackets and commas.
         for (const argument of copy) {
           if (typeof argument === 'string') minimumBytes += Buffer.byteLength(argument) + 2;
@@ -215,6 +238,8 @@ function createSharedRedisIntegration({ runId = randomUUID(), suite, url, token,
     bodyBytes += bytes;
     ownedBytes += newBytes;
     for (const key of staged) owned.add(key);
+    for (const [key, slot] of stagedSlots.keys) logicalSlots.set(key, slot);
+    logicalOwnedBytes += stagedSlots.bytes;
     cleanupTransport ??= next;
     const operation = dispatch(next, { body, path: batched ? path : [] }, rewritten);
     pending.add(operation);
