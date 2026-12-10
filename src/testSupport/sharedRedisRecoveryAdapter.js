@@ -108,8 +108,8 @@ async function readJsonResponse(response, maximum) {
   }
 }
 
-/** Bound a fetch and body decode even if an injected transport ignores its abort signal. */
-async function boundedJsonRequest(url, options, maximum, timeoutMs, fetchImpl, externalSignal) {
+/** Bound fetch/decode and recheck the optional approval deadline at dispatch, even with a custom transport. */
+async function boundedJsonRequest(url, options, maximum, timeoutMs, fetchImpl, externalSignal, expiresAt = Infinity) {
   const controller = new AbortController();
   let timer;
   let onAbort;
@@ -123,6 +123,7 @@ async function boundedJsonRequest(url, options, maximum, timeoutMs, fetchImpl, e
     });
     const request = Promise.resolve().then(async () => {
       if (controller.signal.aborted) refuse('cancelled');
+      if (Date.now() >= expiresAt) refuse('policy_expired');
       const response = await fetchImpl(url, { ...options, redirect: 'error', signal: controller.signal });
       return readJsonResponse(response, maximum);
     });
@@ -188,6 +189,11 @@ async function verifyRun(github, identity, policy, terminal) {
     || writers[0].labels.includes('self-hosted')
     || (terminal && jobs.some(job => job.status !== 'completed'))
     || writers[0].status !== (terminal ? 'completed' : 'in_progress')) refuse('writers_active');
+  if (!terminal && jobName === 'integration') {
+    if (!timestamp.safeParse(writers[0].started_at).success
+      || Date.parse(writers[0].started_at) > Date.now()) refuse('writer_job_start_unverified');
+    return { ...run, jobStartedAt: writers[0].started_at };
+  }
   return run;
 }
 
@@ -269,7 +275,7 @@ function createRecoveryTransport(policy, { fetchImpl = globalThis.fetch, signal 
       const combined = signal ? AbortSignal.any([signal, requestSignal]) : requestSignal;
       return boundedJsonRequest(`${origin}/pipeline`, { method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body) }, LIMITS.redisResponseBytes, 1500, fetchImpl, combined);
+        body: JSON.stringify(body) }, LIMITS.redisResponseBytes, 1500, fetchImpl, combined, Date.parse(policy.expiresAt));
     },
   });
 }
@@ -278,16 +284,20 @@ function createRecoveryTransport(policy, { fetchImpl = globalThis.fetch, signal 
 async function recoverNamespaces({ identity, policy, signal, fetchImpl }) {
   const transport = createRecoveryTransport(policy, { signal, fetchImpl });
   const suites = [];
+  const expiresAt = Date.parse(policy.expiresAt);
+  let reason = null;
   for (const suite of SHARED_REDIS_RECOVERY_SUITES) {
+    if (Date.now() >= expiresAt) { reason = 'policy_expired'; break; }
     if (signal?.aborted) break;
     const recovery = createSharedRedisRecovery({ runId: `github-${identity.runId}-${identity.attempt}`,
       suite, url: transport.url, token: transport.token, transport,
       writerStopped: true, remoteOutcome: 'ambiguous' });
     try { await recovery.cleanup(); } catch { /* Only the library's sanitized summary is retained. */ }
     suites.push({ suite, ...recovery.summary() });
+    if (Date.now() >= expiresAt) { reason = 'policy_expired'; break; }
   }
   return { schemaVersion: 1, scope: 'namespace_cleanup_only', originalRunQualified: false,
-    remoteOutcome: 'ambiguous', cancelled: Boolean(signal?.aborted), suites };
+    remoteOutcome: 'ambiguous', cancelled: Boolean(signal?.aborted), reason, suites };
 }
 
 module.exports = { REPOSITORY, WRITER_WORKFLOW, RECOVERY_WORKFLOW, NAMESPACE_VERSION, LIMITS,

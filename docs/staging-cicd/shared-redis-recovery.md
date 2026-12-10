@@ -34,7 +34,7 @@ the local implementation approval. It contains the following strict fields:
 | `prerequisitesReviewed` | Must be true only after the separate Supabase, resource, privacy, suite/skip and execution-readiness review. |
 | `targetHistoryVerified` | Must be true only after privately reconciling authorized target/credential provenance and unchanged history through recovery. |
 | `logRetentionDays` | Actual separately accepted Actions log retention, 1–90 days. This field is an owner attestation; code does not change or independently inspect that setting. |
-| `expectedRedisUrl`, `expectedRedisToken` | Private independent expectations for the existing deployed-app Redis; compared exactly with `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`. Never copy them to source, receipts, logs or chat. |
+| `expectedRedisUrl`, `expectedRedisToken` | Private independent expectations for the existing deployed-app Redis; compared exactly with `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`. The URL must be a canonical lowercase HTTPS origin ending in `.upstash.io`, optionally followed by one `/`. Explicit ports (including default `:443`), URL credentials, other paths, query strings and fragments are rejected. Never copy the values to source, receipts, logs or chat. |
 
 The owner must freeze this record, the selected target and the configuration
 history throughout the original run and recovery. Do not reuse a policy/revision
@@ -68,8 +68,12 @@ installation and before any test writer, the new preparation step:
    a separate Linux process group. Npm/Jest remain serial within that group.
 
 The supervisor requires both leader exit and a kernel observation that the
-owned group is absent. Remaining descendants, cancellation, a 25-minute child
-deadline or excessive child output cause group termination. Stop observation is
+owned group is absent. Remaining descendants, cancellation, the deadline at
+25 minutes after the authenticated integration job start, or excessive child
+output cause group termination. Setup, metadata checks and start-evidence upload
+consume that same budget; an elapsed deadline prevents child launch. The remaining
+five minutes of the 30-minute job cover shutdown and both two-minute evidence
+uploads. Missing, malformed or future job-start metadata blocks launch. Stop observation is
 bounded to five seconds after cancellation; elapsed time itself is never proof.
 The reviewed source must not detach test writers from that group. A source or
 process-model change requires applicability review.
@@ -136,6 +140,10 @@ independent recovery here passes `remoteOutcome: ambiguous` to the library. Even
 returns a nonzero result and reports `originalRunQualified: false`. Later absence
 does not relabel the original run as passed or prove a timed-out write cannot
 arrive later. Cancellation stops further sends; late results never upgrade it.
+Approval expiry records the static `policy_expired` reason and prevents starting
+further suites while retaining all counts already verified. A Redis failure before
+expiry remains unverified cleanup, without an expiry reason. The transport also
+rechecks the approval deadline immediately before each fetch dispatch.
 
 ## Frozen ceilings, evidence and stop conditions
 
