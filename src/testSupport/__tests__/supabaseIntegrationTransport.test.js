@@ -1,48 +1,4 @@
-const { validateSupabaseIntegrationPolicy } = require('../supabaseIntegrationPolicy');
-
-/** Build synthetic explicit budgets/identities only; these are never live execution defaults. */
-function policyInput() {
-  const work = { requests: 8, requestBytes: 32768, responseBytes: 1024, concurrency: 2 };
-  const cleanup = { requests: 24, requestBytes: 98304, responseBytes: 3072, concurrency: 1 };
-  const resources = ['auth_identity', 'owner', 'receipt', 'date', 'catalog'].map(
-    /** Give each selector an independently reviewed synthetic resource and cleanup operation pair. */
-    (type) => ({ id: type, selectorType: type, container: type === 'auth_identity' ? 'auth.users' : type,
-      lookupOperation: `${type}_lookup`, cleanupOperation: `${type}_remove`,
-      catalogName: type === 'catalog' ? 'temporary_probe' : null,
-      expectation: type === 'catalog' ? 'd'.repeat(64) : null })
-  );
-  const operations = resources.flatMap(
-    /** Model one mutation and two exact recovery operations per synthetic resource. */
-    (resource) => [
-      { id: `${resource.id}_create`, phase: 'work', action: 'mutate', resourceId: resource.id },
-      { id: resource.lookupOperation, phase: 'cleanup', action: 'read', resourceId: resource.id },
-      { id: resource.cleanupOperation, phase: 'cleanup', action: 'mutate', resourceId: resource.id },
-    ]
-  );
-  operations.push({ id: 'read', phase: 'work', action: 'read', resourceId: 'auth_identity' });
-  return { version: 1, sourceSha: 'a'.repeat(40), runId: 'b'.repeat(32), approvalRevision: 'c'.repeat(32),
-    target: { origin: 'https://private-sentinel.invalid', revision: 'e'.repeat(32) },
-    approvedAt: 900, startedAt: 1000, workDeadlineAt: 10000, deadlineAt: 20000, expiresAt: 21000,
-    perRequest: { timeoutMs: 100, requestBytes: 4096, responseBytes: 128 },
-    budgets: { total: { requests: 32, requestBytes: 131072, responseBytes: 4096, concurrency: 3 }, work, cleanup },
-    suites: [{ id: 'suite_a', workDeadlineAt: 10000, deadlineAt: 20000,
-      operations: operations.map(/** Approve only explicitly enumerated synthetic operations. */ (o) => o.id),
-      budgets: { work: { ...work }, cleanup: { ...cleanup } } }],
-    operations, resources, ownership: { maxRecords: 10, maxBytes: 20000,
-      selectorTypes: ['auth_identity', 'owner', 'receipt', 'date', 'catalog'] } };
-}
-
-/** Validate a private fixture with a controlled clock; optional edits exercise rejected policy boundaries. */
-function context(change) {
-  const input = policyInput();
-  if (change) change(input);
-  let now = 1000;
-  const policy = validateSupabaseIntegrationPolicy(input,
-    /** Keep time deterministic and injectable; never read environment or provider state. */ () => now);
-  return { policy,
-    /** Advance the synthetic clock to test expiry and rollback. */
-    setNow(value) { now = value; } };
-}
+const { context } = require('../supabaseIntegrationTestFixtures');
 
 const { createSupabaseIntegrationTransport } = require('../supabaseIntegrationTransport');
 
@@ -316,6 +272,65 @@ describe('bounded injected Supabase transport', /** Exercise observable cancella
       expect(runner.summary().work).toMatchObject({ active: 0, completed: 1, failed: 0 });
       expect(jest.getTimerCount()).toBe(0);
     });
+
+  test.each(['listener', 'abort', 'reader'])('checks the deadline after synchronous %s disposal',
+    /** Final disposal cannot commit a late success or mislabel the transport's own abort as cancellation. */ async (stage) => {
+      jest.useFakeTimers();
+      const { policy, setNow } = context();
+      let cancellations = 0;
+      const reader = { read: jest.fn().mockResolvedValue({ done: true }), releaseLock: jest.fn(),
+        cancel: jest.fn(/** Advance time only on the outer request's final reader cleanup. */ () => {
+          if (++cancellations === 2 && stage === 'reader') setNow(1100);
+        }) };
+      const send = jest.fn(/** Observe the transport's disposal abort without creating provider I/O. */ async ({ signal }) => {
+        signal.addEventListener('abort', /** Simulate synchronous adapter cleanup consuming the remaining window. */ () => {
+          if (stage === 'abort') setNow(1100);
+        });
+        return { status: 200, redirected: false, body: {
+          /** Expose a controlled reader whose second cancellation occurs during final disposal. */ getReader() { return reader; },
+        } };
+      });
+      const signal = { aborted: false, addEventListener: jest.fn(),
+        removeEventListener: jest.fn(/** Listener disposal may consume time even when its private error is swallowed. */ () => {
+          if (stage === 'listener') { setNow(1100); throw new Error('private-sentinel'); }
+        }) };
+      const runner = channel(policy, send);
+      const result = await runner.work.request(request(policy), { signal });
+      expect(result).toMatchObject({ ok: false, code: 'timeout', responseCompleted: true });
+      expect(JSON.stringify(result)).not.toContain('private-sentinel');
+      expect(runner.summary().work).toMatchObject({ active: 0, failed: 1 });
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+  test('bounds consecutive empty body chunks even when the injected clock stays fixed',
+    /** A microtask-only stream must terminate locally without relying on timers being delivered. */ async () => {
+      jest.useFakeTimers();
+      const { policy } = context();
+      let reads = 0;
+      const reader = { cancel: jest.fn(), releaseLock: jest.fn(),
+        read: jest.fn(/** The finite test sentinel prevents a broken implementation from hanging Jest indefinitely. */ async () => {
+          if (++reads > 128) throw new Error('private-sentinel');
+          return { done: false, value: new Uint8Array(0) };
+        }) };
+      const runner = channel(policy, /** Inject an immediately resolving stream with no byte progress. */ async () => ({
+        status: 200, redirected: false, body: {
+          /** Return the empty-chunk stream whose local read count must remain bounded. */ getReader() { return reader; },
+        },
+      }));
+      expect(await runner.work.request(request(policy))).toMatchObject({ ok: false, code: 'response_bound', responseBytes: 0 });
+      expect(reads).toBeLessThanOrEqual(128);
+      expect(runner.summary().work.active).toBe(0);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+  test('resets the empty-read bound after byte progress', /** Harmless empty chunks between finite payload chunks remain supported. */ async () => {
+    const { policy } = context();
+    const chunks = [...Array(40).fill(''), 'a', ...Array(40).fill(''), 'b'];
+    const inspect = jest.fn();
+    const runner = channel(policy, /** Return a finite response with progress separating empty reads. */ async () => response(chunks));
+    expect(await runner.work.request(request(policy), { inspect })).toMatchObject({ ok: true, responseBytes: 2 });
+    expect(inspect.mock.calls[0][0].toString()).toBe('ab');
+  });
 
   test.each(['queued', 'headers', 'body', 'decoder', 'release'])('checks the request deadline at %s without timer delivery',
     /** Per-request expiry must remain a timeout through the final decoder and response boundary. */ async (stage) => {

@@ -6,6 +6,7 @@ const requestSchema = z.object({ target: z.string().max(256), suiteId: z.string(
   operationId: z.string().max(64), body: z.string() }).strict();
 const cleanupChannels = new WeakMap();
 const controlledPolicies = new WeakSet();
+const MAX_EMPTY_READS = 64;
 
 /** Initialize numeric counters only; no private request, response or provider object is retained here. */
 function counters() {
@@ -105,8 +106,10 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
     }
 
     /** Check time/target/cancellation at each async boundary so late promises cannot revive work. */
-    function check() {
-      if (finished || controller.signal.aborted) fail(['timeout', 'expired'].includes(failure) ? failure : 'cancelled', refusalScope);
+    function check(afterDisposal = false) {
+      if (externalSignal?.aborted || failure === 'cancelled' || (!afterDisposal && (finished || controller.signal.aborted))) {
+        fail(['timeout', 'expired'].includes(failure) ? failure : 'cancelled', refusalScope);
+      }
       if (!targetMatches()) fail('target_mismatch', 'run');
       let now;
       try { now = policyNow(policy); } catch (error) {
@@ -124,6 +127,28 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
       return { ok, code, refusalScope, admitted, dispatched, responseCompleted,
         remoteOutcome: dispatched ? 'unsettled' : 'not_dispatched',
         requestBytes: admitted ? bodyBytes : 0, responseBytes: observedBytes };
+    }
+
+    /** Dispose synchronously once before committing success; own aborts stop late tasks without becoming caller cancellation. */
+    function dispose() {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      if (onExternalAbort) {
+        try { externalSignal?.removeEventListener('abort', onExternalAbort); } catch { /* Continue local cleanup without exposing signal errors. */ }
+      }
+      if (onLocalAbort) controller.signal.removeEventListener('abort', onLocalAbort);
+      controller.abort();
+      cancelReader(reader);
+      state.active.delete(controller);
+      if (admitted) {
+        for (const stats of [state.stats, suiteStats]) {
+          stats.active--;
+          stats.responseBytesObserved += observedBytes;
+          if (responseCompleted) stats.completed++;
+          if (dispatched && !responseCompleted) stats.ambiguous++;
+        }
+      }
     }
 
     try {
@@ -153,8 +178,8 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
       bodyBytes = Buffer.byteLength(parsed.body);
       if (bodyBytes > policy.perRequest.requestBytes) fail('resource_bound', 'suite');
       suiteStats = suites.get(parsed.suiteId)[phase];
-      if (!capacity(state.stats, policy.budgets[phase], bodyBytes)) fail('resource_bound', 'run');
       if (!capacity(suiteStats, selected.suite.budgets[phase], bodyBytes)) fail('resource_bound', 'suite');
+      if (!capacity(state.stats, policy.budgets[phase], bodyBytes)) fail('resource_bound', 'run');
       for (const stats of [state.stats, suiteStats]) {
         stats.reserved++;
         stats.requestBytes += bodyBytes;
@@ -205,12 +230,18 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
             if (response?.redirected !== false || (response.status >= 300 && response.status < 400)) fail('redirect');
             if (!Number.isInteger(response?.status) || response.status < 100 || response.status > 599 || !reader) fail('invalid_response');
             const chunks = [];
+            let emptyReads = 0;
             while (true) {
               const chunk = await reader.read();
               check();
               if (!chunk || typeof chunk.done !== 'boolean') fail('invalid_response');
               if (chunk.done) break;
               if (!(chunk.value instanceof Uint8Array)) fail('invalid_response');
+              if (chunk.value.byteLength === 0) {
+                if (++emptyReads >= MAX_EMPTY_READS) fail('response_bound');
+                continue;
+              }
+              emptyReads = 0;
               if (chunk.value.byteLength > policy.perRequest.responseBytes - observedBytes) fail('response_bound');
               observedBytes += chunk.value.byteLength;
               if (inspect) chunks.push(Buffer.from(chunk.value));
@@ -232,30 +263,14 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
       );
       const completed = await Promise.race([task, interrupted]);
       check();
+      dispose();
+      check(true);
       return completed;
     } catch {
       if (phase === 'work' || refusalScope === 'run' || ['cancelled', 'target_mismatch'].includes(failure)) closePhase(phase);
       if (admitted) { state.stats.failed++; suiteStats.failed++; }
       return result(false, failure);
-    } finally {
-      finished = true;
-      clearTimeout(timer);
-      if (onExternalAbort) {
-        try { externalSignal?.removeEventListener('abort', onExternalAbort); } catch { /* Continue local cleanup without exposing signal errors. */ }
-      }
-      if (onLocalAbort) controller.signal.removeEventListener('abort', onLocalAbort);
-      controller.abort();
-      cancelReader(reader);
-      state.active.delete(controller);
-      if (admitted) {
-        for (const stats of [state.stats, suiteStats]) {
-          stats.active--;
-          stats.responseBytesObserved += observedBytes;
-          if (responseCompleted) stats.completed++;
-          if (dispatched && !responseCompleted) stats.ambiguous++;
-        }
-      }
-    }
+    } finally { dispose(); }
   }
 
   const work = Object.freeze({
