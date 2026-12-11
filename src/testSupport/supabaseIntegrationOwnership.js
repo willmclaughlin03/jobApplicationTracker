@@ -88,24 +88,26 @@ function validateSnapshot(policy, input) {
  * A timed-out CAS may have committed: the controller is poisoned and restart must reload.
  */
 async function storeCall(policy, deadline, action) {
-  const remaining = deadline - policyNow(policy);
+  const now = policyNow(policy);
+  const effectiveDeadline = Math.min(deadline, now + policy.perRequest.timeoutMs);
+  const remaining = effectiveDeadline - now;
   if (remaining <= 0) throw boundaryError('expired');
   let timer;
   let finished = false;
   try {
     const timeout = new Promise(/** Keep stalled durable acknowledgement bounded locally. */ (_, reject) => {
       timer = setTimeout(/** Reject statically; no provider error is retained. */ () => reject(boundaryError('store_failed')),
-        Math.min(remaining, policy.perRequest.timeoutMs));
+        remaining);
     });
     const task = Promise.resolve().then(
       /** Recheck expiry immediately before store dispatch, including time spent queued in microtasks. */
       () => {
-        if (finished || policyNow(policy) >= deadline) throw boundaryError('expired');
+        if (finished || policyNow(policy) >= effectiveDeadline) throw boundaryError('expired');
         return action();
       }
     );
     const result = await Promise.race([task, timeout]);
-    if (policyNow(policy) >= deadline) throw boundaryError('expired');
+    if (policyNow(policy) >= effectiveDeadline) throw boundaryError('expired');
     return result;
   } catch { throw boundaryError('store_failed'); }
   finally { finished = true; clearTimeout(timer); }
@@ -174,7 +176,12 @@ async function createSupabaseIntegrationOwnership({ policy, store }) {
   async function reserve(input) {
     if (snapshot.recoveryClaimed) throw boundaryError('reservation_consumed');
     const intent = parseBoundary(intentSchema, input, 'invalid_ownership');
-    const { deadline } = selectOperation(policy, intent.suiteId, intent.operationId, 'work');
+    const { deadline, operation } = selectOperation(policy, intent.suiteId, intent.operationId, 'work');
+    const resource = policy.resources.find(/** Use the approved operation's exact recovery container. */ (r) => r.id === operation.resourceId);
+    // Every Auth UUID has the same serialized size; reserve space for lookup resolution before it is known.
+    const observedId = intent.selector.type === 'auth_identity' ? '00000000-0000-4000-8000-000000000000' : null;
+    const descriptor = { container: resource.container, selector: intent.selector, observedId };
+    if (Buffer.byteLength(JSON.stringify(descriptor)) > policy.perRequest.requestBytes) throw boundaryError('resource_bound');
     const record = { ...intent, state: 'may_dispatch', observedId: null };
     await commit({ ...snapshot, records: [...snapshot.records, record] }, deadline);
     return issue(snapshot.records[snapshot.records.length - 1], 'work', intent.operationId);

@@ -213,8 +213,9 @@ describe('bounded injected Supabase transport', /** Exercise observable cancella
     const runner = channel(policy, send);
     expect(await runner.work.request(request(policy))).toMatchObject({ code: 'redirect' });
     expect(send).toHaveBeenCalledTimes(1);
-    const other = channel(policy, /** Simulate a private provider failure to verify static diagnostics and preserved ambiguity. */ async () => { throw new Error('private-sentinel'); });
-    const result = await other.work.request(request(policy));
+    const { policy: otherPolicy } = context();
+    const other = channel(otherPolicy, /** Simulate a private provider failure to verify static diagnostics and preserved ambiguity. */ async () => { throw new Error('private-sentinel'); });
+    const result = await other.work.request(request(otherPolicy));
     expect(result.code).toBe('transport_failed');
     expect(JSON.stringify(result)).not.toContain('private-sentinel');
   });
@@ -229,8 +230,10 @@ describe('bounded injected Supabase transport', /** Exercise observable cancella
     expect((await runner.work.request(input, { permit })).ok).toBe(true);
     expect((await runner.work.request(input, { permit })).ok).toBe(false);
     expect(send).toHaveBeenCalledTimes(1);
-    const unowned = channel(policy, send);
-    expect((await unowned.work.request(input)).dispatched).toBe(false);
+    const { policy: otherPolicy } = context();
+    const unowned = channel(otherPolicy, send);
+    expect(await unowned.work.request({ ...request(otherPolicy), operationId: 'auth_identity_create' }))
+      .toMatchObject({ code: 'invalid_ownership', dispatched: false });
     expect(send).toHaveBeenCalledTimes(1);
   });
 
@@ -256,4 +259,105 @@ describe('bounded injected Supabase transport', /** Exercise observable cancella
       .toMatchObject({ ok: false, code: 'invalid_input', dispatched: false });
     expect(send).not.toHaveBeenCalled();
   });
+
+  test('cannot reset the run budget by constructing another transport', /** Only one controller can own a validated policy's counters. */ async () => {
+    const { policy } = context(/** Exhaust the single work request while preserving the cleanup reservation. */
+      (p) => { p.budgets.work.requests = p.suites[0].budgets.work.requests = 1; });
+    const send = jest.fn(/** Complete the sole authorized synthetic work request. */ async () => response());
+    const runner = channel(policy, send);
+    expect((await runner.work.request(request(policy))).ok).toBe(true);
+    expect(/** Reusing the policy must not allocate fresh read counters. */ () => channel(policy, send)).toThrow('invalid_input');
+    expect((await runner.work.request(request(policy))).code).toBe('resource_bound');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(runner.summary().cleanup).toMatchObject({ reserved: 0, closed: false });
+  });
+
+  test.each(['listener', 'timer'])('does not queue a send after %s setup fails',
+    /** Setup errors must be synchronous to admission so a rejected race cannot still dispatch. */ async (stage) => {
+      jest.useFakeTimers();
+      const { policy } = context();
+      const send = jest.fn(/** A setup failure must prevent this otherwise successful provider call. */ async () => response());
+      const runner = channel(policy, send);
+      const signal = { aborted: false,
+        addEventListener: jest.fn(/** Simulate a malformed external signal failing during registration. */ () => {
+          if (stage === 'listener') throw new Error('private-sentinel');
+        }), removeEventListener: jest.fn() };
+      const timer = stage === 'timer' ? jest.spyOn(global, 'setTimeout').mockImplementationOnce(
+        /** Fail before the transport can create its send task. */ () => { throw new Error('private-sentinel'); }) : null;
+      try {
+        const result = await runner.work.request(request(policy), { signal });
+        expect(result).toMatchObject({ ok: false, admitted: true, dispatched: false });
+        expect(send).not.toHaveBeenCalled();
+        expect(signal.removeEventListener).toHaveBeenCalledWith('abort', expect.any(Function));
+        expect(runner.summary().work.active).toBe(0);
+        expect(JSON.stringify(result)).not.toContain('private-sentinel');
+        expect(jest.getTimerCount()).toBe(0);
+      } finally { timer?.mockRestore(); }
+    });
+
+  test('listener removal failure preserves the sanitized success and remaining cleanup',
+    /** An untrusted signal cannot prevent local abort, reader cleanup, or active-count release. */ async () => {
+      jest.useFakeTimers();
+      const { policy } = context();
+      const reader = { read: jest.fn().mockResolvedValue({ done: true }), cancel: jest.fn(), releaseLock: jest.fn() };
+      const send = jest.fn(/** Supply an observable stream reader without retaining any raw response in the result. */
+        async () => ({ status: 200, redirected: false, body: {
+          /** Return the reader whose final cancellation can be counted despite a failing external listener. */
+          getReader() { return reader; },
+        } }));
+      const runner = channel(policy, send);
+      const signal = { aborted: false, addEventListener: jest.fn(),
+        removeEventListener: jest.fn(/** Throw a private error during external listener disposal. */ () => { throw new Error('private-sentinel'); }) };
+      const result = await runner.work.request(request(policy), { signal });
+      expect(result).toMatchObject({ ok: true, code: 'response_completed', dispatched: true });
+      expect(JSON.stringify(result)).not.toContain('private-sentinel');
+      expect(send.mock.calls[0][0].signal.aborted).toBe(true);
+      expect(reader.cancel).toHaveBeenCalledTimes(2);
+      expect(runner.summary().work).toMatchObject({ active: 0, completed: 1, failed: 0 });
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+  test.each(['queued', 'headers', 'body', 'decoder', 'release'])('checks the request deadline at %s without timer delivery',
+    /** Per-request expiry must remain a timeout through the final decoder and response boundary. */ async (stage) => {
+      jest.useFakeTimers();
+      const { policy, setNow } = context();
+      const reader = { read: jest.fn(/** Advance the injected clock at EOF without running the timer queue. */ async () => {
+        if (stage === 'body') setNow(1100);
+        return { done: true };
+      }), cancel: jest.fn(), releaseLock: jest.fn(/** Advance time after the task's last check but before its public completion. */ () => {
+        if (stage === 'release') setNow(1100);
+      }) };
+      const send = jest.fn(/** Advance the header clock or expose a controlled body reader. */ async () => {
+        if (stage === 'headers') setNow(1100);
+        return ['body', 'release'].includes(stage) ? { status: 200, redirected: false, body: {
+          /** Connect the synthetic response to the deadline-advancing reader. */ getReader() { return reader; },
+        } } : response();
+      });
+      const runner = channel(policy, send);
+      const inspect = jest.fn(/** Exercise deadline enforcement after synchronous response decoding too. */ () => {
+        if (stage === 'decoder') setNow(1100);
+      });
+      const pending = runner.work.request(request(policy), { inspect });
+      if (stage === 'queued') setNow(1100);
+      expect(await pending).toMatchObject({ ok: false, code: 'timeout', dispatched: stage !== 'queued' });
+      expect(send).toHaveBeenCalledTimes(stage === 'queued' ? 0 : 1);
+      expect(runner.summary().work.active).toBe(0);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+  test.each(['clock', 'timer'])('reports authorization expiry when that window ends first via %s',
+    /** The authorization deadline remains distinct from the later per-request deadline. */ async (source) => {
+      jest.useFakeTimers();
+      const { policy, setNow } = context();
+      setNow(9950);
+      const send = jest.fn(/** Complete at authorization expiry or stall until its timer fires. */ async () => {
+        if (source === 'timer') return new Promise(/** Deliberately leave headers pending for local expiry. */ () => {});
+        setNow(10000); return response();
+      });
+      const runner = channel(policy, send);
+      const pending = runner.work.request(request(policy));
+      if (source === 'timer') await jest.advanceTimersByTimeAsync(50);
+      expect(await pending).toMatchObject({ ok: false, code: 'expired', dispatched: true });
+      expect(jest.getTimerCount()).toBe(0);
+    });
 });

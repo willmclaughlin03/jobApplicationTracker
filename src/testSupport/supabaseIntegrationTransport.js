@@ -5,6 +5,7 @@ const { consumeOwnershipPermit } = require('./supabaseIntegrationOwnership');
 const requestSchema = z.object({ target: z.string().max(256), suiteId: z.string().max(64),
   operationId: z.string().max(64), body: z.string() }).strict();
 const cleanupChannels = new WeakMap();
+const controlledPolicies = new WeakSet();
 
 /** Initialize numeric counters only; no private request, response or provider object is retained here. */
 function counters() {
@@ -28,11 +29,14 @@ function cancelReader(reader) {
  * not from unchecked body fields; this library cannot police arbitrary injected code.
  * inspect(bytes) is an optional trusted, synchronous PRIVATE decoder; its return value is
  * discarded. Public results contain only fixed labels/counts. Bytes do not prove billed usage.
+ * A validated policy admits one controller; recreating it cannot reset read reservations.
  */
 function createSupabaseIntegrationTransport({ policy, transport }) {
   policyNow(policy);
   if (typeof transport?.send !== 'function' || transport.target !== policy.target.origin
     || transport.retries !== 0 || transport.redirect !== 'error') throw boundaryError('invalid_input');
+  if (controlledPolicies.has(policy)) throw boundaryError('invalid_input');
+  controlledPolicies.add(policy);
   const selectedSend = transport.send;
   const send = selectedSend.bind(transport);
   const phases = { work: { stats: counters(), active: new Set(), closed: false },
@@ -79,6 +83,9 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
     let observedBytes = 0;
     let bodyBytes = 0;
     let failure = 'transport_failed';
+    let refusalScope = null;
+    let requestDeadline;
+    let authorizationDeadline;
     let timer;
     let reader;
     let onExternalAbort;
@@ -89,33 +96,51 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
     const controller = new AbortController();
 
     /** Throw only static local failures; the provider's exception never supplies diagnostics. */
-    function fail(code) { failure = code; throw boundaryError(code); }
+    function fail(code, scope = null) { failure = code; refusalScope = scope; throw boundaryError(code); }
+
+    /** Classify the first elapsed bound; only authorization expiry can exhaust a suite's window. */
+    function deadlineFailure() {
+      const code = requestDeadline < authorizationDeadline ? 'timeout' : 'expired';
+      return { code, scope: code === 'expired' ? (authorizationDeadline === policy.deadlineAt ? 'run' : 'suite') : null };
+    }
 
     /** Check time/target/cancellation at each async boundary so late promises cannot revive work. */
-    function check(deadline) {
-      if (finished || controller.signal.aborted) fail(failure === 'timeout' ? 'timeout' : 'cancelled');
-      if (!targetMatches()) fail('target_mismatch');
+    function check() {
+      if (finished || controller.signal.aborted) fail(['timeout', 'expired'].includes(failure) ? failure : 'cancelled', refusalScope);
+      if (!targetMatches()) fail('target_mismatch', 'run');
       let now;
-      try { now = policyNow(policy); } catch { fail('expired'); }
-      if (now >= deadline) fail('expired');
+      try { now = policyNow(policy); } catch (error) {
+        fail(error.code === 'expired' ? deadlineFailure().code : 'expired', 'run');
+      }
+      if (now >= Math.min(requestDeadline, authorizationDeadline)) {
+        const { code, scope } = deadlineFailure();
+        fail(code, scope);
+      }
+      return now;
     }
 
     /** Emit only bounded counters and fixed state labels, never a raw request or response. */
     function result(ok, code) {
-      return { ok, code, admitted, dispatched, responseCompleted,
+      return { ok, code, refusalScope, admitted, dispatched, responseCompleted,
         remoteOutcome: dispatched ? 'unsettled' : 'not_dispatched',
         requestBytes: admitted ? bodyBytes : 0, responseBytes: observedBytes };
     }
 
     try {
-      if (state.closed) fail('closed');
+      if (state.closed) fail('closed', 'run');
       let parsed;
       let selected;
       try {
         parsed = parseBoundary(requestSchema, input);
         selected = selectOperation(policy, parsed.suiteId, parsed.operationId, phase);
-      } catch (error) { fail(error.code || 'invalid_input'); }
-      if (parsed.target !== policy.target.origin || !targetMatches()) fail('target_mismatch');
+      } catch (error) {
+        if (error.code === 'expired') {
+          try { policyNow(policy); } catch { fail('expired', 'run'); }
+          fail('expired', 'suite');
+        }
+        fail(error.code || 'invalid_input');
+      }
+      if (parsed.target !== policy.target.origin || !targetMatches()) fail('target_mismatch', 'run');
       if (!options || Object.keys(options).some(
         /** Reject undocumented options such as retries, redirect overrides or settlement assertions. */
         (key) => !['signal', 'permit', 'inspect'].includes(key)
@@ -126,10 +151,10 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
       if (inspect !== undefined && typeof inspect !== 'function') fail('invalid_input');
       if (signal?.aborted) fail('cancelled');
       bodyBytes = Buffer.byteLength(parsed.body);
-      if (bodyBytes > policy.perRequest.requestBytes) fail('resource_bound');
+      if (bodyBytes > policy.perRequest.requestBytes) fail('resource_bound', 'suite');
       suiteStats = suites.get(parsed.suiteId)[phase];
-      if (!capacity(state.stats, policy.budgets[phase], bodyBytes)
-        || !capacity(suiteStats, selected.suite.budgets[phase], bodyBytes)) fail('resource_bound');
+      if (!capacity(state.stats, policy.budgets[phase], bodyBytes)) fail('resource_bound', 'run');
+      if (!capacity(suiteStats, selected.suite.budgets[phase], bodyBytes)) fail('resource_bound', 'suite');
       for (const stats of [state.stats, suiteStats]) {
         stats.reserved++;
         stats.requestBytes += bodyBytes;
@@ -138,29 +163,35 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
       }
       admitted = true;
       state.active.add(controller);
-      const deadline = Math.min(selected.deadline, selected.now + policy.perRequest.timeoutMs);
+      authorizationDeadline = selected.deadline;
+      requestDeadline = selected.now + policy.perRequest.timeoutMs;
+      const deadline = Math.min(authorizationDeadline, requestDeadline);
       const interrupted = new Promise(/** Enforce a local deadline even when the injected send/read ignores abort. */ (_, reject) => {
         /** Abort listeners reject only statically and do not copy an external signal's reason. */
-        onLocalAbort = () => reject(boundaryError(failure === 'timeout' ? 'timeout' : 'cancelled'));
-        /** Propagate external cancellation without retaining its potentially private reason. */
-        onExternalAbort = () => { failure = 'cancelled'; controller.abort(); };
-        controller.signal.addEventListener('abort', onLocalAbort, { once: true });
-        signal?.addEventListener('abort', onExternalAbort, { once: true });
-        timer = setTimeout(/** Expiry covers headers AND complete response-body consumption. */ () => {
-          failure = 'timeout'; controller.abort();
-        }, Math.max(0, deadline - policyNow(policy)));
-        if (signal?.aborted) onExternalAbort();
+        onLocalAbort = () => reject(boundaryError(['timeout', 'expired'].includes(failure) ? failure : 'cancelled'));
       });
+      // Setup may throw before the race is installed; always handle any cancellation rejection.
+      interrupted.catch(/** Discard static cancellation after failed setup; no send task exists yet. */ () => {});
+      /** Propagate external cancellation without retaining its potentially private reason. */
+      onExternalAbort = () => { failure = 'cancelled'; controller.abort(); };
+      controller.signal.addEventListener('abort', onLocalAbort, { once: true });
+      signal?.addEventListener('abort', onExternalAbort, { once: true });
+      const setupNow = check();
+      timer = setTimeout(/** Expiry covers headers AND complete response-body consumption. */ () => {
+        const { code, scope } = deadlineFailure();
+        failure = code; refusalScope = scope; controller.abort();
+      }, Math.max(0, deadline - setupNow));
+      if (signal?.aborted) onExternalAbort();
       const task = Promise.resolve().then(
         /** One dispatch only; all late results are handled by the race and cannot schedule retries. */
         async () => {
-          check(deadline);
+          check();
           let intent = null;
           if (selected.operation.action === 'mutate' || phase === 'cleanup') {
             try { intent = consumeOwnershipPermit(permit, policy, parsed.suiteId, parsed.operationId, phase); }
             catch { fail('invalid_ownership'); }
           }
-          check(deadline);
+          check();
           dispatched = true;
           state.stats.dispatched++;
           suiteStats.dispatched++;
@@ -170,13 +201,13 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
           // A late header response must have its body cancelled even after the public call returned.
           if (response?.body?.getReader) reader = response.body.getReader();
           try {
-            check(deadline);
+            check();
             if (response?.redirected !== false || (response.status >= 300 && response.status < 400)) fail('redirect');
             if (!Number.isInteger(response?.status) || response.status < 100 || response.status > 599 || !reader) fail('invalid_response');
             const chunks = [];
             while (true) {
               const chunk = await reader.read();
-              check(deadline);
+              check();
               if (!chunk || typeof chunk.done !== 'boolean') fail('invalid_response');
               if (chunk.done) break;
               if (!(chunk.value instanceof Uint8Array)) fail('invalid_response');
@@ -194,21 +225,25 @@ function createSupabaseIntegrationTransport({ policy, transport }) {
                 fail('invalid_response');
               }
             }
-            check(deadline);
+            check();
             return result(true, 'response_completed');
           } finally { cancelReader(reader); }
         }
       );
-      return await Promise.race([task, interrupted]);
+      const completed = await Promise.race([task, interrupted]);
+      check();
+      return completed;
     } catch {
-      if (phase === 'work' || ['resource_bound', 'expired', 'cancelled', 'target_mismatch'].includes(failure)) closePhase(phase);
+      if (phase === 'work' || refusalScope === 'run' || ['cancelled', 'target_mismatch'].includes(failure)) closePhase(phase);
       if (admitted) { state.stats.failed++; suiteStats.failed++; }
       return result(false, failure);
     } finally {
       finished = true;
       clearTimeout(timer);
-      externalSignal?.removeEventListener('abort', onExternalAbort);
-      controller.signal.removeEventListener('abort', onLocalAbort);
+      if (onExternalAbort) {
+        try { externalSignal?.removeEventListener('abort', onExternalAbort); } catch { /* Continue local cleanup without exposing signal errors. */ }
+      }
+      if (onLocalAbort) controller.signal.removeEventListener('abort', onLocalAbort);
       controller.abort();
       cancelReader(reader);
       state.active.delete(controller);

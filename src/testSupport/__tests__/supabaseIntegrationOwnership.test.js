@@ -144,6 +144,51 @@ describe('durable intent contract', /** Test persistence and reconstruction with
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  test.each(['queued', 'committed'])('enforces the store request deadline while %s without timer delivery',
+    /** A delayed timer cannot authorize late CAS work or revive a possibly committed controller. */ async (stage) => {
+      jest.useFakeTimers();
+      const { policy, setNow } = context();
+      const store = memoryStore(policy);
+      const original = store.compareAndSwap.getMockImplementation();
+      const ownership = await createSupabaseIntegrationOwnership({ policy, store });
+      if (stage === 'committed') store.compareAndSwap.mockImplementation(
+        /** Persist the record, then advance only the injected clock before returning its ACK. */
+        async (request) => { const ack = await original(request); setNow(1100); return ack; });
+      const pending = ownership.reserve(authIntent());
+      if (stage === 'queued') setNow(1100);
+      await expect(pending).rejects.toThrow('store_failed');
+      expect(store.compareAndSwap).toHaveBeenCalledTimes(stage === 'queued' ? 0 : 1);
+      expect(ownership.summary().available).toBe(false);
+      await expect(ownership.reserve(authIntent(2))).rejects.toThrow('store_failed');
+      const restored = await createSupabaseIntegrationOwnership({ policy, store });
+      expect(restored.summary().records).toBe(stage === 'queued' ? 0 : 1);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+  test.each([
+    ['auth_identity', -1], ['auth_identity', 0], ['receipt', -1], ['receipt', 0],
+  ])('checks the exact %s recovery descriptor at cap offset %s before CAS',
+    /** Recovery must fit with any resolved Auth UUID; an exact byte fit remains usable. */ async (type, offset) => {
+      const intent = type === 'auth_identity' ? authIntent() : { ...authIntent(),
+        operationId: 'receipt_create', resourceId: 'receipt', selector: { type: 'receipt', receiptId: 'fixture' } };
+      const observedId = type === 'auth_identity' ? '11111111-1111-4111-8111-111111111111' : null;
+      const descriptor = { container: type === 'auth_identity' ? 'auth.users' : 'receipt', selector: intent.selector, observedId };
+      const { policy } = context(/** Set the cap at the serialized recovery boundary, including its JSON envelope. */
+        (p) => { p.perRequest.requestBytes = Buffer.byteLength(JSON.stringify(descriptor)) + offset; });
+      const store = memoryStore(policy);
+      const ownership = await createSupabaseIntegrationOwnership({ policy, store });
+      if (offset < 0) {
+        if (observedId) expect(Buffer.byteLength(JSON.stringify({ ...descriptor, observedId: null })))
+          .toBeLessThan(policy.perRequest.requestBytes);
+        await expect(ownership.reserve(intent)).rejects.toThrow('resource_bound');
+        expect(store.compareAndSwap).not.toHaveBeenCalled();
+        expect(ownership.summary()).toMatchObject({ records: 0, available: true });
+      } else {
+        await expect(ownership.reserve(intent)).resolves.toEqual({});
+        expect(store.compareAndSwap).toHaveBeenCalledTimes(1);
+      }
+    });
+
   test('reconstructs a lost response from a new store-backed controller', /** No returned ID or afterAll registry is needed to retain exact intent. */ async () => {
     const { policy } = context();
     const store = memoryStore(policy);
@@ -188,9 +233,21 @@ describe('durable intent contract', /** Test persistence and reconstruction with
       if (kind === 'incomplete') snapshot.complete = false;
       if (kind === 'attribution') snapshot.scope.runId = 'f'.repeat(32);
       if (kind === 'unknown_data') snapshot.password = 'private-sentinel';
-      if (kind === 'oversized') snapshot.records = Array(11).fill({ ...authIntent(), state: 'may_dispatch', observedId: null });
+      if (kind === 'oversized') {
+        snapshot.records = Array.from({ length: 11 },
+          /** Isolate the record cap with otherwise valid, distinct reservations. */
+          (_, index) => ({ ...authIntent(index + 1), state: 'may_dispatch', observedId: null }));
+        snapshot.revision = 11;
+        expect(Buffer.byteLength(JSON.stringify(snapshot))).toBeLessThan(policy.ownership.maxBytes);
+      }
       store.load.mockResolvedValue(snapshot);
       await expect(createSupabaseIntegrationOwnership({ policy, store })).rejects.toThrow('invalid_ownership');
+      if (kind === 'oversized') {
+        const { policy: largerPolicy } = context(/** Change only the record cap to prove the fixture is otherwise valid. */
+          (p) => { p.ownership.maxRecords = 11; });
+        const restored = await createSupabaseIntegrationOwnership({ policy: largerPolicy, store });
+        expect(restored.summary().records).toBe(11);
+      }
     });
 
   test.each(['wildcard', 'payload', 'conflict'])('rejects %s selectors',

@@ -86,9 +86,12 @@ describe('strict offline Supabase policy', /** Exercise public refusal behavior 
     expect(/** Read the injected clock lazily so Jest can assert deadline or rollback refusal. */ () => policyNow(policy)).toThrow('expired');
     const input = policyInput();
     input.target.origin = 'private-sentinel';
-    try { validateSupabaseIntegrationPolicy(input, /** Return the approved synthetic start time without consulting the environment. */ () => 1000); } catch (error) {
-      expect(error.message).not.toContain('private-sentinel');
-      expect(error.cause).toBeUndefined();
-    }
+    let failure;
+    try { validateSupabaseIntegrationPolicy(input, /** Return the approved synthetic start time without consulting the environment. */ () => 1000); } catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(Error);
+    expect(failure.code).toBe('invalid_policy');
+    expect(failure.message).not.toContain(input.target.origin);
+    expect(JSON.stringify(failure)).not.toContain(input.target.origin);
+    expect(failure).not.toHaveProperty('cause');
   });
 });

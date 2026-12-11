@@ -44,6 +44,17 @@ function context(change) {
     setNow(value) { now = value; } };
 }
 
+/** Split synthetic quotas across two suites so refusal isolation is tested below the shared run caps. */
+function addSecondSuite(input) {
+  for (const phase of ['work', 'cleanup']) {
+    for (const key of ['requests', 'requestBytes', 'responseBytes']) input.suites[0].budgets[phase][key] /= 2;
+    input.suites[0].budgets[phase].concurrency = 1;
+  }
+  input.budgets.cleanup.concurrency = 2;
+  input.budgets.total.concurrency = 4;
+  input.suites.push({ ...JSON.parse(JSON.stringify(input.suites[0])), id: 'suite_b' });
+}
+
 const { createSupabaseIntegrationOwnership } = require('../supabaseIntegrationOwnership');
 
 /** Copy only synthetic JSON fixtures to simulate process-independent persistence. */
@@ -147,7 +158,9 @@ describe('independent exact recovery', /** Test failure continuation, ambiguity 
       cleanup: runner.cleanup, adapters: adapters(policy) }).run();
     expect(result).toMatchObject({ attempted: 1, deleted: 1, absentNow: 1, originalAmbiguous: 1 });
     expect(send.mock.calls.map(/** Project static operation labels to verify exact dependency-safe request order. */ ([r]) => r.operation.id)).toEqual(['auth_identity_lookup', 'auth_identity_remove', 'auth_identity_lookup']);
+    expect(JSON.parse(send.mock.calls[0][0].body)).toEqual({ container: 'auth.users', selector: authIntent().selector, observedId: null });
     expect(JSON.parse(send.mock.calls[1][0].body)).toMatchObject({ selector: authIntent().selector, observedId: userId });
+    expect(JSON.parse(send.mock.calls[2][0].body)).toEqual({ container: 'auth.users', selector: authIntent().selector, observedId: userId });
     expect(JSON.stringify(result)).not.toContain(userId);
   });
 
@@ -248,21 +261,24 @@ describe('independent exact recovery', /** Test failure continuation, ambiguity 
     expect(send).not.toHaveBeenCalled();
   });
 
-  test('per-request cleanup timeout still attempts later independent fixtures', /** One hung lookup cannot consume the whole teardown sequence. */ async () => {
+  test.each(['timer', 'clock'])('per-request cleanup timeout via %s still attempts later independent fixtures', /** One hung lookup cannot consume the whole teardown sequence. */ async (source) => {
     jest.useFakeTimers();
     try {
-      const { policy } = context();
+      const { policy, setNow } = context();
       const ownership = await createSupabaseIntegrationOwnership({ policy, store: memoryStore(policy) });
       await ownership.reserve(authIntent());
       await ownership.reserve(authIntent(2));
       const send = jest.fn().mockImplementationOnce(
-        /** Leave one provider request pending forever to exercise the local timeout. */
-        () => new Promise(/** Model headers that never arrive without allocating timers or network. */ () => {})
+        /** Advance only the request clock or leave headers pending until the local timer fires. */
+        () => {
+          if (source === 'clock') { setNow(1100); return reply({ outcome: 'absent' }); }
+          return new Promise(/** Model headers that never arrive without allocating timers or network. */ () => {});
+        }
       ).mockResolvedValue(reply({ outcome: 'absent' }));
       const runner = channel(policy, send);
       const pending = createSupabaseIntegrationRecovery({ policy, ownership,
         cleanup: runner.cleanup, adapters: adapters(policy) }).run();
-      await jest.advanceTimersByTimeAsync(101);
+      if (source === 'timer') await jest.advanceTimersByTimeAsync(101);
       expect(await pending).toMatchObject({ attempted: 2, failed: 1, absentNow: 1, unattempted: 0 });
       expect(send).toHaveBeenCalledTimes(2);
       expect(jest.getTimerCount()).toBe(0);
@@ -290,6 +306,7 @@ describe('independent exact recovery', /** Test failure continuation, ambiguity 
     const ownership = await createSupabaseIntegrationOwnership({ policy, store: memoryStore(policy) });
     await ownership.reserve(authIntent());
     await ownership.reserve(authIntent(2));
+    setNow(14950);
     const send = jest.fn(/** Expire the suite after headers arrive to exercise the response-time guard. */ async () => {
       setNow(15000);
       return reply({ outcome: 'absent' });
@@ -300,4 +317,59 @@ describe('independent exact recovery', /** Test failure continuation, ambiguity 
     expect(result).toMatchObject({ attempted: 1, failed: 1, unattempted: 1, absentNow: 0 });
     expect(send).toHaveBeenCalledTimes(1);
   });
+
+  test.each(['requests', 'requestBytes', 'responseBytes', 'deadline', 'expired_before_dispatch'])('continues another suite after suite-local %s exhaustion',
+    /** Dedicated suite allowances cannot close the shared cleanup channel or skip independent reservations. */ async (limit) => {
+      const { policy, setNow } = context(/** Restrict only suite A while leaving suite B's allowance available. */ (p) => {
+        addSecondSuite(p);
+        if (limit === 'requests') p.suites[0].budgets.cleanup.requests = 1;
+        if (limit === 'responseBytes') p.suites[0].budgets.cleanup.responseBytes = p.perRequest.responseBytes;
+        if (limit === 'requestBytes') {
+          p.perRequest.requestBytes = Buffer.byteLength(JSON.stringify({ container: 'auth.users',
+            selector: authIntent().selector, observedId: '11111111-1111-4111-8111-111111111111' }));
+          p.suites[0].budgets.cleanup.requestBytes = p.perRequest.requestBytes;
+        }
+        if (['deadline', 'expired_before_dispatch'].includes(limit)) p.suites[0].deadlineAt = 15000;
+      });
+      const ownership = await createSupabaseIntegrationOwnership({ policy, store: memoryStore(policy) });
+      await ownership.reserve({ ...authIntent(3), suiteId: 'suite_b' });
+      await ownership.reserve(authIntent());
+      await ownership.reserve(authIntent(2));
+      if (limit === 'deadline') setNow(14950);
+      if (limit === 'expired_before_dispatch') setNow(15000);
+      const send = jest.fn(/** Expire only suite A, or consume one request from its restricted quota. */ async ({ suiteId }) => {
+        if (limit === 'deadline' && suiteId === 'suite_a') setNow(15000);
+        return reply({ outcome: 'absent' });
+      });
+      const runner = channel(policy, send);
+      const result = await createSupabaseIntegrationRecovery({ policy, ownership,
+        cleanup: runner.cleanup, adapters: adapters(policy) }).run();
+      const alreadyExpired = limit === 'expired_before_dispatch';
+      expect(result).toMatchObject({ attempted: alreadyExpired ? 1 : 2, failed: limit === 'deadline' ? 1 : 0,
+        unattempted: alreadyExpired ? 2 : 1, absentNow: limit === 'deadline' || alreadyExpired ? 1 : 2 });
+      expect(result.failures).toContain('cleanup_bound');
+      expect(send.mock.calls.map(/** Identify which approved suites actually reached the provider. */ ([r]) => r.suiteId))
+        .toEqual(alreadyExpired ? ['suite_b'] : ['suite_a', 'suite_b']);
+      expect(runner.summary().cleanup).toMatchObject({ reserved: alreadyExpired ? 1 : 2, closed: false, active: 0 });
+    });
+
+  test.each(['deadline', 'target'])('stops all suites after a run-wide %s failure',
+    /** Suite isolation cannot weaken a shared run deadline or pinned target. */ async (kind) => {
+      const { policy, setNow } = context(addSecondSuite);
+      const ownership = await createSupabaseIntegrationOwnership({ policy, store: memoryStore(policy) });
+      await ownership.reserve({ ...authIntent(2), suiteId: 'suite_b' });
+      await ownership.reserve(authIntent());
+      const transport = { target: policy.target.origin, retries: 0, redirect: 'error',
+        send: jest.fn(/** Invalidate the shared run contract after its first provider dispatch. */ async () => {
+          if (kind === 'deadline') setNow(20000);
+          else transport.target = 'https://other.invalid';
+          return reply({ outcome: 'absent' });
+        }) };
+      const runner = createSupabaseIntegrationTransport({ policy, transport });
+      const result = await createSupabaseIntegrationRecovery({ policy, ownership,
+        cleanup: runner.cleanup, adapters: adapters(policy) }).run();
+      expect(result).toMatchObject({ attempted: 1, failed: 1, unattempted: 1, absentNow: 0 });
+      expect(transport.send).toHaveBeenCalledTimes(1);
+      expect(runner.summary().cleanup.closed).toBe(true);
+    });
 });

@@ -42,8 +42,16 @@ function createSupabaseIntegrationRecovery({ policy, ownership, cleanup, adapter
       reservationsRetained: records.length, remoteSettlement: 'unproven', failures: [] };
     const failures = new Set();
     const outcomes = new Map();
+    const exhaustedSuites = new Set();
+    const childrenByParent = new Map();
     let exhausted = false;
-    for (const record of records) if (record.state !== 'response_completed') report.originalAmbiguous++;
+    for (const record of records) {
+      if (record.state !== 'response_completed') report.originalAmbiguous++;
+      if (record.parentId !== null) {
+        if (!childrenByParent.has(record.parentId)) childrenByParent.set(record.parentId, []);
+        childrenByParent.get(record.parentId).push(record);
+      }
+    }
 
     /** Bind a single lookup/delete/verification to exact reviewed selectors and a one-use recovery permit. */
     async function dispatch(record, resource, action, observedId, markDispatched) {
@@ -63,7 +71,8 @@ function createSupabaseIntegrationRecovery({ policy, ownership, cleanup, adapter
         },
       });
       if (response.dispatched) markDispatched();
-      if (['resource_bound', 'expired', 'closed', 'cancelled', 'target_mismatch'].includes(response.code)) exhausted = true;
+      if (response.refusalScope === 'suite') exhaustedSuites.add(record.suiteId);
+      if (response.refusalScope === 'run' || ['closed', 'cancelled', 'target_mismatch'].includes(response.code)) exhausted = true;
       if (!response.ok || !decoded || decoded.outcome === 'error') throw boundaryError('invalid_recovery');
       if (action === 'lookup' && decoded.outcome === 'present') {
         if (record.selector.type === 'auth_identity') {
@@ -78,12 +87,12 @@ function createSupabaseIntegrationRecovery({ policy, ownership, cleanup, adapter
       (record) => ({ label: 'fixture_cleanup',
         /** Continue independent fixtures after failures, but retain any parent whose child remains unresolved. */
         async cleanup() {
-          const blocked = records.some(/** A failed/unattempted dependent prevents its parent's deletion. */
-            (child) => child.parentId === record.id && outcomes.get(child.id) !== true);
-          if (exhausted || blocked) {
+          const blocked = (childrenByParent.get(record.id) || []).some(/** A failed/unattempted dependent prevents its parent's deletion. */
+            (child) => outcomes.get(child.id) !== true);
+          if (exhausted || exhaustedSuites.has(record.suiteId) || blocked) {
             report.unattempted++;
             outcomes.set(record.id, false);
-            failures.add(exhausted ? 'cleanup_bound' : 'dependency_unresolved');
+            failures.add(exhausted || exhaustedSuites.has(record.suiteId) ? 'cleanup_bound' : 'dependency_unresolved');
             return;
           }
           let attempted = false;
@@ -103,7 +112,7 @@ function createSupabaseIntegrationRecovery({ policy, ownership, cleanup, adapter
           } catch {
             if (attempted) report.failed++;
             outcomes.set(record.id, false);
-            failures.add(exhausted ? 'cleanup_bound' : 'cleanup_unverified');
+            failures.add(exhausted || exhaustedSuites.has(record.suiteId) ? 'cleanup_bound' : 'cleanup_unverified');
             return { error: boundaryError('invalid_recovery') };
           } finally {
             if (attempted) report.attempted++;
