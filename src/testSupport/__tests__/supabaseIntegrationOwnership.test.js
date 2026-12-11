@@ -1,48 +1,5 @@
+const { context } = require('../supabaseIntegrationTestFixtures');
 const { validateSupabaseIntegrationPolicy } = require('../supabaseIntegrationPolicy');
-
-/** Build synthetic explicit budgets/identities only; these are never live execution defaults. */
-function policyInput() {
-  const work = { requests: 8, requestBytes: 32768, responseBytes: 1024, concurrency: 2 };
-  const cleanup = { requests: 24, requestBytes: 98304, responseBytes: 3072, concurrency: 1 };
-  const resources = ['auth_identity', 'owner', 'receipt', 'date', 'catalog'].map(
-    /** Give each selector an independently reviewed synthetic resource and cleanup operation pair. */
-    (type) => ({ id: type, selectorType: type, container: type === 'auth_identity' ? 'auth.users' : type,
-      lookupOperation: `${type}_lookup`, cleanupOperation: `${type}_remove`,
-      catalogName: type === 'catalog' ? 'temporary_probe' : null,
-      expectation: type === 'catalog' ? 'd'.repeat(64) : null })
-  );
-  const operations = resources.flatMap(
-    /** Model one mutation and two exact recovery operations per synthetic resource. */
-    (resource) => [
-      { id: `${resource.id}_create`, phase: 'work', action: 'mutate', resourceId: resource.id },
-      { id: resource.lookupOperation, phase: 'cleanup', action: 'read', resourceId: resource.id },
-      { id: resource.cleanupOperation, phase: 'cleanup', action: 'mutate', resourceId: resource.id },
-    ]
-  );
-  operations.push({ id: 'read', phase: 'work', action: 'read', resourceId: 'auth_identity' });
-  return { version: 1, sourceSha: 'a'.repeat(40), runId: 'b'.repeat(32), approvalRevision: 'c'.repeat(32),
-    target: { origin: 'https://private-sentinel.invalid', revision: 'e'.repeat(32) },
-    approvedAt: 900, startedAt: 1000, workDeadlineAt: 10000, deadlineAt: 20000, expiresAt: 21000,
-    perRequest: { timeoutMs: 100, requestBytes: 4096, responseBytes: 128 },
-    budgets: { total: { requests: 32, requestBytes: 131072, responseBytes: 4096, concurrency: 3 }, work, cleanup },
-    suites: [{ id: 'suite_a', workDeadlineAt: 10000, deadlineAt: 20000,
-      operations: operations.map(/** Approve only explicitly enumerated synthetic operations. */ (o) => o.id),
-      budgets: { work: { ...work }, cleanup: { ...cleanup } } }],
-    operations, resources, ownership: { maxRecords: 10, maxBytes: 20000,
-      selectorTypes: ['auth_identity', 'owner', 'receipt', 'date', 'catalog'] } };
-}
-
-/** Validate a private fixture with a controlled clock; optional edits exercise rejected policy boundaries. */
-function context(change) {
-  const input = policyInput();
-  if (change) change(input);
-  let now = 1000;
-  const policy = validateSupabaseIntegrationPolicy(input,
-    /** Keep time deterministic and injectable; never read environment or provider state. */ () => now);
-  return { policy,
-    /** Advance the synthetic clock to test expiry and rollback. */
-    setNow(value) { now = value; } };
-}
 
 const { createSupabaseIntegrationOwnership } = require('../supabaseIntegrationOwnership');
 
@@ -189,6 +146,33 @@ describe('durable intent contract', /** Test persistence and reconstruction with
       }
     });
 
+  test.each([1, 2, 3])('keeps ACK validation and publication within the original deadline at clock check %s',
+    /** A persisted CAS cannot authorize work when validation or a later continuation consumes its remaining time. */ async (lateCheck) => {
+      jest.useFakeTimers();
+      const { policy: input } = context();
+      let validating = false;
+      let checks = 0;
+      const policy = validateSupabaseIntegrationPolicy(input,
+        /** Advance only after ACK field validation, isolating its original per-request deadline. */
+        () => validating && ++checks >= lateCheck ? 1100 : 1000);
+      const store = memoryStore(policy);
+      const persist = store.compareAndSwap.getMockImplementation();
+      const ownership = await createSupabaseIntegrationOwnership({ policy, store });
+      store.compareAndSwap.mockImplementation(/** Persist normally, then consume time while validating the provider ACK. */ async (request) => {
+        const ack = await persist(request);
+        return { revision: ack.revision,
+          /** Model synchronous ACK validation work without firing the independent timer. */
+          get acknowledged() { validating = true; return true; },
+        };
+      });
+      await expect(ownership.reserve(authIntent())).rejects.toThrow('store_failed');
+      expect(ownership.summary()).toMatchObject({ available: false, records: lateCheck === 3 ? 1 : 0 });
+      expect(store.snapshot().records).toHaveLength(1);
+      const restored = await createSupabaseIntegrationOwnership({ policy, store });
+      expect(restored.summary()).toMatchObject({ available: true, records: 1 });
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
   test('reconstructs a lost response from a new store-backed controller', /** No returned ID or afterAll registry is needed to retain exact intent. */ async () => {
     const { policy } = context();
     const store = memoryStore(policy);
@@ -244,7 +228,7 @@ describe('durable intent contract', /** Test persistence and reconstruction with
       await expect(createSupabaseIntegrationOwnership({ policy, store })).rejects.toThrow('invalid_ownership');
       if (kind === 'oversized') {
         const { policy: largerPolicy } = context(/** Change only the record cap to prove the fixture is otherwise valid. */
-          (p) => { p.ownership.maxRecords = 11; });
+          (p) => { p.runId = policy.runId; p.ownership.maxRecords = 11; });
         const restored = await createSupabaseIntegrationOwnership({ policy: largerPolicy, store });
         expect(restored.summary().records).toBe(11);
       }
@@ -264,19 +248,22 @@ describe('durable intent contract', /** Test persistence and reconstruction with
       await expect(ownership.reserve(input)).rejects.toThrow(kind === 'conflict' ? 'ownership_conflict' : 'invalid_ownership');
     });
 
-  test('requires an exact acknowledged Auth parent for owner-filtered rows', /** Unrelated owners cannot be deleted via a child intent. */ async () => {
+  test.each(['AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'])(
+    'requires the acknowledged Auth parent regardless of UUID case: %s', /** Different owners and duplicate physical selectors remain forbidden. */ async (observedId) => {
     const { policy } = context();
     const store = memoryStore(policy);
     const ownership = await createSupabaseIntegrationOwnership({ policy, store });
     const permit = await ownership.reserve(authIntent());
     consumeOwnershipPermit(permit, policy, 'suite_a', 'auth_identity_create', 'work');
-    await ownership.recordOutcome(permit, { state: 'response_completed', observedId: '11111111-1111-4111-8111-111111111111' });
+    await ownership.recordOutcome(permit, { state: 'response_completed', observedId });
     const child = { ...authIntent(2), operationId: 'owner_create', resourceId: 'owner', parentId: authIntent().id,
       selector: { type: 'owner', ownerId: '22222222-2222-4222-8222-222222222222' } };
     await expect(ownership.reserve(child)).rejects.toThrow('ownership_conflict');
-    child.selector.ownerId = '11111111-1111-4111-8111-111111111111';
+    child.selector.ownerId = observedId === observedId.toLowerCase() ? observedId.toUpperCase() : observedId.toLowerCase();
     await expect(ownership.reserve(child)).resolves.toEqual({});
-  });
+    await expect(ownership.reserve({ ...child, id: authIntent(3).id,
+      selector: { ...child.selector, ownerId: observedId } })).rejects.toThrow('ownership_conflict');
+    });
 
   test('requires exact catalog expectations and consumes date reservations', /** Arbitrary SQL and widened dates never enter the journal. */ async () => {
     const { policy } = context();
@@ -303,6 +290,27 @@ describe('durable intent contract', /** Test persistence and reconstruction with
     expect(result.dispatched).toBe(false);
     expect(send).not.toHaveBeenCalled();
   });
+
+  test.each(['original', 'restored'])('a claim by the %s controller fences unused permits across the journal scope',
+    /** Local coordination spans policy copies and store wrappers but does not prove remote settlement. */ async (claimant) => {
+      const { policy } = context();
+      const store = memoryStore(policy);
+      const original = await createSupabaseIntegrationOwnership({ policy, store });
+      const used = await original.reserve(authIntent());
+      const unused = await original.reserve(authIntent(2));
+      const restoredPolicy = validateSupabaseIntegrationPolicy(policy, /** Reconstruct the same journal under a fresh clock. */ () => 1000);
+      const restored = await createSupabaseIntegrationOwnership({ policy: restoredPolicy, store: { ...store } });
+      const sent = consumeOwnershipPermit(used, policy, 'suite_a', 'auth_identity_create', 'work');
+      expect(sent.state).toBe('may_dispatch');
+      const claim = await claimSupabaseIntegrationRecovery(claimant === 'original' ? original : restored,
+        claimant === 'original' ? policy : restoredPolicy);
+      expect(claim.records[0].state).toBe('may_dispatch');
+      const send = jest.fn();
+      expect(await channel(policy, send).work.request(mutation(policy), { permit: unused }))
+        .toMatchObject({ dispatched: false, code: 'invalid_ownership' });
+      expect(send).not.toHaveBeenCalled();
+      expect(store.snapshot().records[0].state).toBe('may_dispatch');
+    });
 
   test('cannot bind two Auth identities to the same observed owner', /** Conflicting returned IDs must retain uncertainty instead of enabling broad owner cleanup. */ async () => {
     const { policy } = context();

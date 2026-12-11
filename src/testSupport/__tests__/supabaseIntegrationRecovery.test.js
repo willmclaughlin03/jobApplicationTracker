@@ -1,48 +1,4 @@
-const { validateSupabaseIntegrationPolicy } = require('../supabaseIntegrationPolicy');
-
-/** Build synthetic explicit budgets/identities only; these are never live execution defaults. */
-function policyInput() {
-  const work = { requests: 8, requestBytes: 32768, responseBytes: 1024, concurrency: 2 };
-  const cleanup = { requests: 24, requestBytes: 98304, responseBytes: 3072, concurrency: 1 };
-  const resources = ['auth_identity', 'owner', 'receipt', 'date', 'catalog'].map(
-    /** Give each selector an independently reviewed synthetic resource and cleanup operation pair. */
-    (type) => ({ id: type, selectorType: type, container: type === 'auth_identity' ? 'auth.users' : type,
-      lookupOperation: `${type}_lookup`, cleanupOperation: `${type}_remove`,
-      catalogName: type === 'catalog' ? 'temporary_probe' : null,
-      expectation: type === 'catalog' ? 'd'.repeat(64) : null })
-  );
-  const operations = resources.flatMap(
-    /** Model one mutation and two exact recovery operations per synthetic resource. */
-    (resource) => [
-      { id: `${resource.id}_create`, phase: 'work', action: 'mutate', resourceId: resource.id },
-      { id: resource.lookupOperation, phase: 'cleanup', action: 'read', resourceId: resource.id },
-      { id: resource.cleanupOperation, phase: 'cleanup', action: 'mutate', resourceId: resource.id },
-    ]
-  );
-  operations.push({ id: 'read', phase: 'work', action: 'read', resourceId: 'auth_identity' });
-  return { version: 1, sourceSha: 'a'.repeat(40), runId: 'b'.repeat(32), approvalRevision: 'c'.repeat(32),
-    target: { origin: 'https://private-sentinel.invalid', revision: 'e'.repeat(32) },
-    approvedAt: 900, startedAt: 1000, workDeadlineAt: 10000, deadlineAt: 20000, expiresAt: 21000,
-    perRequest: { timeoutMs: 100, requestBytes: 4096, responseBytes: 128 },
-    budgets: { total: { requests: 32, requestBytes: 131072, responseBytes: 4096, concurrency: 3 }, work, cleanup },
-    suites: [{ id: 'suite_a', workDeadlineAt: 10000, deadlineAt: 20000,
-      operations: operations.map(/** Approve only explicitly enumerated synthetic operations. */ (o) => o.id),
-      budgets: { work: { ...work }, cleanup: { ...cleanup } } }],
-    operations, resources, ownership: { maxRecords: 10, maxBytes: 20000,
-      selectorTypes: ['auth_identity', 'owner', 'receipt', 'date', 'catalog'] } };
-}
-
-/** Validate a private fixture with a controlled clock; optional edits exercise rejected policy boundaries. */
-function context(change) {
-  const input = policyInput();
-  if (change) change(input);
-  let now = 1000;
-  const policy = validateSupabaseIntegrationPolicy(input,
-    /** Keep time deterministic and injectable; never read environment or provider state. */ () => now);
-  return { policy,
-    /** Advance the synthetic clock to test expiry and rollback. */
-    setNow(value) { now = value; } };
-}
+const { context } = require('../supabaseIntegrationTestFixtures');
 
 /** Split synthetic quotas across two suites so refusal isolation is tested below the shared run caps. */
 function addSecondSuite(input) {
@@ -285,19 +241,37 @@ describe('independent exact recovery', /** Test failure continuation, ambiguity 
     } finally { jest.useRealTimers(); }
   });
 
-  test('lookup cannot replace an already recorded Auth owner', /** A changed result must block deletion rather than redirect it. */ async () => {
+  test.each([null, '22222222-2222-4222-8222-222222222222'])('lookup rejects a missing or different recorded Auth owner: %s', /** A changed result must block deletion rather than redirect it. */ async (observedId) => {
     const { policy } = context();
     const ownership = await createSupabaseIntegrationOwnership({ policy, store: memoryStore(policy) });
     const permit = await ownership.reserve(authIntent());
     consumeOwnershipPermit(permit, policy, 'suite_a', 'auth_identity_create', 'work');
     await ownership.recordOutcome(permit, { state: 'response_completed', observedId: '11111111-1111-4111-8111-111111111111' });
-    const send = jest.fn().mockResolvedValue(reply({ outcome: 'present', observedId: '22222222-2222-4222-8222-222222222222' }));
+    const send = jest.fn().mockResolvedValue(reply({ outcome: 'present', observedId }));
     const runner = channel(policy, send);
     const result = await createSupabaseIntegrationRecovery({ policy, ownership,
       cleanup: runner.cleanup, adapters: adapters(policy) }).run();
     expect(result).toMatchObject({ attempted: 1, failed: 1, deleted: 0, reservationsRetained: 1 });
     expect(send).toHaveBeenCalledTimes(1);
   });
+
+  test('lookup accepts equivalent UUID spellings for a recorded Auth owner',
+    /** UUID case cannot prevent exact recovery of the acknowledged identity. */ async () => {
+      const { policy } = context();
+      const ownership = await createSupabaseIntegrationOwnership({ policy, store: memoryStore(policy) });
+      const permit = await ownership.reserve(authIntent());
+      consumeOwnershipPermit(permit, policy, 'suite_a', 'auth_identity_create', 'work');
+      const observedId = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
+      await ownership.recordOutcome(permit, { state: 'response_completed', observedId });
+      const send = jest.fn().mockResolvedValueOnce(reply({ outcome: 'present', observedId: observedId.toLowerCase() }))
+        .mockResolvedValueOnce(reply({ outcome: 'deleted' })).mockResolvedValueOnce(reply({ outcome: 'absent' }));
+      const runner = channel(policy, send);
+      expect(await createSupabaseIntegrationRecovery({ policy, ownership,
+        cleanup: runner.cleanup, adapters: adapters(policy) }).run())
+        .toMatchObject({ attempted: 1, failed: 0, deleted: 1, absentNow: 1 });
+      expect(JSON.parse(send.mock.calls[1][0].body)).toMatchObject({ selector: authIntent().selector,
+        observedId: observedId.toLowerCase() });
+    });
 
   test('suite expiry stops remaining cleanup without consuming a different allowance', /** A per-suite deadline remains binding below the run deadline. */ async () => {
     const { policy, setNow } = context(/** Give this suite a shorter cleanup window than its run. */ (p) => {
@@ -351,6 +325,36 @@ describe('independent exact recovery', /** Test failure continuation, ambiguity 
       expect(send.mock.calls.map(/** Identify which approved suites actually reached the provider. */ ([r]) => r.suiteId))
         .toEqual(alreadyExpired ? ['suite_b'] : ['suite_a', 'suite_b']);
       expect(runner.summary().cleanup).toMatchObject({ reserved: alreadyExpired ? 1 : 2, closed: false, active: 0 });
+    });
+
+  test('a request exceeding both remaining byte budgets does not skip another suite that still fits',
+    /** Mixed sizes leave shared capacity useful even when one suite's next descriptor exceeds both limits. */ async () => {
+      const long = { ...authIntent(), selector: { type: 'auth_identity', identity: `${'x'.repeat(190)}@example.invalid` } };
+      const short = { ...authIntent(4), suiteId: 'suite_b', operationId: 'receipt_create', resourceId: 'receipt',
+        selector: { type: 'receipt', receiptId: 'short' } };
+      const longBytes = Buffer.byteLength(JSON.stringify({ container: 'auth.users', selector: long.selector, observedId: null }));
+      const shortBytes = Buffer.byteLength(JSON.stringify({ container: 'receipt', selector: short.selector, observedId: null }));
+      expect(longBytes).toBeGreaterThan(2 * shortBytes);
+      const { policy } = context(/** Allocate each suite one long lookup plus one short lookup without unused run headroom. */ (p) => {
+        addSecondSuite(p);
+        p.perRequest.requestBytes = longBytes + shortBytes;
+        for (const suite of p.suites) suite.budgets.cleanup.requestBytes = p.perRequest.requestBytes;
+        p.budgets.cleanup.requestBytes = 2 * p.perRequest.requestBytes;
+      });
+      const ownership = await createSupabaseIntegrationOwnership({ policy, store: memoryStore(policy) });
+      await ownership.reserve(short);
+      await ownership.reserve({ ...long, id: authIntent(3).id, selector: { ...long.selector, identity: `z${long.selector.identity.slice(1)}` } });
+      await ownership.reserve({ ...long, id: authIntent(2).id, suiteId: 'suite_b',
+        selector: { ...long.selector, identity: `y${long.selector.identity.slice(1)}` } });
+      await ownership.reserve(long);
+      const send = jest.fn(/** Every dispatched lookup observes absence without further requests. */ async () => reply({ outcome: 'absent' }));
+      const runner = channel(policy, send);
+      const result = await createSupabaseIntegrationRecovery({ policy, ownership,
+        cleanup: runner.cleanup, adapters: adapters(policy) }).run();
+      expect(result).toMatchObject({ attempted: 3, failed: 0, unattempted: 1, absentNow: 3, failures: ['cleanup_bound'] });
+      expect(send.mock.calls.map(/** Confirm suite B's smaller remaining request is still dispatched. */ ([r]) => r.suiteId))
+        .toEqual(['suite_a', 'suite_b', 'suite_b']);
+      expect(runner.summary().cleanup).toMatchObject({ closed: false, requestBytes: 2 * longBytes + shortBytes });
     });
 
   test.each(['deadline', 'target'])('stops all suites after a run-wide %s failure',

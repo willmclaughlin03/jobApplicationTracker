@@ -76,7 +76,7 @@ function createSupabaseIntegrationRecovery({ policy, ownership, cleanup, adapter
       if (!response.ok || !decoded || decoded.outcome === 'error') throw boundaryError('invalid_recovery');
       if (action === 'lookup' && decoded.outcome === 'present') {
         if (record.selector.type === 'auth_identity') {
-          if (!decoded.observedId || (observedId && decoded.observedId !== observedId)) throw boundaryError('invalid_recovery');
+          if (!decoded.observedId || (observedId && decoded.observedId.toLowerCase() !== observedId.toLowerCase())) throw boundaryError('invalid_recovery');
         } else if (decoded.observedId !== null) throw boundaryError('invalid_recovery');
       }
       return decoded;
