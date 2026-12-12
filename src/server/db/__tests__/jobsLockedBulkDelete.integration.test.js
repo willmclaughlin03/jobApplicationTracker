@@ -16,6 +16,9 @@ import {
 } from '../../../shared/constants/storage.js';
 import { STORAGE_STATUSES } from '../../../shared/constants/billing.js';
 
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('bulk-delete');
+
 const MIGRATIONS_DIR = join(process.cwd(), 'migrations');
 const JOBS_STORAGE_MIGRATION_FILE = '016_jobs_storage_state_boundary.sql';
 const JOBS_ATOMIC_CREATE_MIGRATION_FILE = '017_jobs_atomic_create_quota.sql';
@@ -263,17 +266,8 @@ describeOrSkip('Suite G - Jobs locked bulk delete integration', () => {
    * @returns {Promise<string>} Created auth user id.
    */
   async function createTestUser() {
-    const email = `locked-bulk-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.test`;
-    const { data, error } = await serviceClient.auth.admin.createUser({
-      email,
-      password: 'TestPassword123!',
-      email_confirm: true,
-    });
-
-    if (error) throw error;
-    const userId = data.user.id;
-    cleanupUserIds.add(userId);
-    return userId;
+    const user = await createFreshUser(serviceClient, fixtures.nextEmail(), cleanupUserIds);
+    return user.id;
   }
 
   /**
@@ -380,14 +374,14 @@ describeOrSkip('Suite G - Jobs locked bulk delete integration', () => {
   }
 
   beforeAll(async () => {
-    const { createClient } = await import('@supabase/supabase-js');
+    const { createClient } = await import('../../../testSupport/supabaseTestClient.js');
 
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
     });
 
     await ensureJobsLockedBulkDeleteMigrationsApplied();
-  });
+  }, 240_000);
 
   afterAll(async () => {
     if (!serviceClient) return;
@@ -427,7 +421,7 @@ describeOrSkip('Suite G - Jobs locked bulk delete integration', () => {
           },
         ]
       : []);
-  });
+  }, 600_000);
 
   it('deletes locked rows only and preserves active rows for terminal-Free users', async () => {
     const userId = await createTestUser();

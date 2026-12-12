@@ -19,6 +19,10 @@ import {
   LOCKED_BULK_DELETE_ROW_LIMIT,
 } from '../../../shared/constants/storage.js';
 import { STORAGE_CREATE_ERROR_CODES, STORAGE_STATUSES } from '../../../shared/constants/billing.js';
+const { createFixedTokenClient } = require('../../../testSupport/supabaseTestClient.js');
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('degradation');
+
 const {
   cleanupJobsStorageDegradation,
 } = require('../../../testSupport/jobsStorageDegradationCleanup.js');
@@ -350,26 +354,12 @@ describeOrSkip('Suite H - Final paid-to-free storage degradation integration', (
   /**
    * Create a temporary confirmed auth user for integration tests.
    *
-   * @param {string} prefix Email/local-part prefix.
+   * Uses the next deterministic run/suite/Auth slot before dispatch.
    * @returns {Promise<{id: string, email: string}>} Created user identity.
    */
-  async function createTempUser(prefix) {
-    const email = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.test`;
-    const { data, error } = await serviceClient.auth.admin.createUser({
-      email,
-      password: `Test-${randomUUID()}!`,
-      email_confirm: true,
-    });
-
-    if (error) throw error;
-    const userId = data?.user?.id;
-
-    if (!userId) {
-      throw new Error(`createUser returned no id for ${email}`);
-    }
-
-    cleanupUserIds.add(userId);
-    return { id: userId, email };
+  async function createTempUser() {
+    const user = await createFreshUser(serviceClient, fixtures.nextEmail(), cleanupUserIds);
+    return user;
   }
 
   /**
@@ -395,13 +385,13 @@ describeOrSkip('Suite H - Final paid-to-free storage degradation integration', (
       auth: { persistSession: false },
     });
 
-    const { error: verifyError } = await userClient.auth.verifyOtp({
+    const { data: verified, error: verifyError } = await userClient.auth.verifyOtp({
       type: 'magiclink',
       token_hash: tokenHash,
     });
     if (verifyError) throw verifyError;
 
-    return userClient;
+    return createFixedTokenClient(verified?.session?.access_token);
   }
 
   /**
@@ -631,7 +621,7 @@ describeOrSkip('Suite H - Final paid-to-free storage degradation integration', (
   }
 
   beforeAll(async () => {
-    ({ createClient } = await import('@supabase/supabase-js'));
+    ({ createClient } = await import('../../../testSupport/supabaseTestClient.js'));
 
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
@@ -640,6 +630,10 @@ describeOrSkip('Suite H - Final paid-to-free storage degradation integration', (
       auth: { persistSession: false },
     });
 
+    // Bind before service imports; use the validated test client without app aliases.
+    jest.doMock('../../lib/supabaseServer.js',
+      /** Supply the validated test admin to the real service modules at import time. */
+      () => ({ supabaseAdmin: serviceClient }));
     await ensureFinalStorageMigrationsApplied();
 
     ({
@@ -649,12 +643,12 @@ describeOrSkip('Suite H - Final paid-to-free storage degradation integration', (
       deleteJob,
     } = await import('../../services/jobService.js'));
     ({ getJobsCsvExportForUser } = await import('../../services/jobExportService.js'));
-  });
+  }, 240_000);
 
   /** Attempt every recorded fixture cleanup before reporting sanitized failures. */
   afterAll(async () => {
     await cleanupJobsStorageDegradation(serviceClient, cleanupUserIds);
-  });
+  }, 600_000);
 
   test('H1: final jobs storage migration fixtures exist', () => {
     expect(existsSync(FREE_ACCESS_MIGRATION_PATH)).toBe(true);

@@ -16,6 +16,9 @@ import {
   STORAGE_STATUSES,
 } from '../../../shared/constants/billing.js';
 
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('atomic');
+
 const MIGRATIONS_DIR = join(process.cwd(), 'migrations');
 const JOBS_STORAGE_MIGRATION_FILE = '016_jobs_storage_state_boundary.sql';
 const JOBS_ATOMIC_CREATE_MIGRATION_FILE = '017_jobs_atomic_create_quota.sql';
@@ -200,25 +203,12 @@ describeOrSkip('Suite D - Jobs atomic create quota integration', () => {
   /**
    * Create a temporary confirmed auth user for integration tests.
    *
-   * @param {string} prefix Email/local-part prefix.
+   * Uses the next deterministic run/suite/Auth slot before dispatch.
    * @returns {Promise<{id: string, email: string}>} Created user identity.
    */
-  async function createTempUser(prefix) {
-    const email = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`;
-    const { data, error } = await serviceClient.auth.admin.createUser({
-      email,
-      email_confirm: true,
-    });
-
-    if (error) throw error;
-
-    const id = data?.user?.id;
-    if (!id) {
-      throw new Error(`createUser returned no id for ${email}`);
-    }
-
-    cleanupUserIds.add(id);
-    return { id, email };
+  async function createTempUser() {
+    const user = await createFreshUser(serviceClient, fixtures.nextEmail(), cleanupUserIds);
+    return user;
   }
 
   /**
@@ -348,14 +338,14 @@ describeOrSkip('Suite D - Jobs atomic create quota integration', () => {
   }
 
   beforeAll(async () => {
-    const { createClient } = await import('@supabase/supabase-js');
+    const { createClient } = await import('../../../testSupport/supabaseTestClient.js');
 
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
     });
 
     await ensureJobsAtomicCreateMigrationsApplied();
-  });
+  }, 240_000);
 
   afterAll(async () => {
     if (!serviceClient) return;
@@ -373,7 +363,7 @@ describeOrSkip('Suite D - Jobs atomic create quota integration', () => {
         cleanup: () => serviceClient.auth.admin.deleteUser(userId),
       })),
     ]);
-  });
+  }, 600_000);
 
   test('D1: atomic create quota migration file exists', () => {
     expect(existsSync(join(MIGRATIONS_DIR, JOBS_ATOMIC_CREATE_MIGRATION_FILE))).toBe(true);

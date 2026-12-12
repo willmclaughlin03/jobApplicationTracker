@@ -24,7 +24,13 @@
  *   header-only / cookie-only, null bytes in cookie values
  */
 
-const { createClient } = require('@supabase/supabase-js');
+// Multi-request setup/tests need more than the individual 10s transport deadline.
+jest.setTimeout(60_000);
+
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('csrf');
+
+const { createClient } = require('../../../testSupport/supabaseTestClient.js');
 const {
     SUPABASE_TEST_PROJECT_REF_ENV_NAME,
     TEST_CSRF_FALLBACK,
@@ -89,13 +95,7 @@ describeIntegration('csrf.js — integration (real crypto, real user)', () => {
             TEST_URL,
             TEST_SERVICE_KEY
         );
-        const testEmail = `csrf-test-${Date.now()}@integration-test.local`;
-        const { data, error } = await supabase.auth.admin.createUser({
-            email: testEmail,
-            email_confirm: true,
-        });
-        if (error) throw new Error(`Test user creation failed: ${error.message}`);
-        testUserId = data.user.id;
+        testUserId = (await createFreshUser(supabase, fixtures.nextEmail())).id;
     });
 
     afterAll(async () => {

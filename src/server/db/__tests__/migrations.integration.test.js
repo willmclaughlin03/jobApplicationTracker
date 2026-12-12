@@ -28,6 +28,12 @@
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
 
+// Multi-request setup/tests need more than the individual 10s transport deadline.
+jest.setTimeout(60_000);
+
+const { createFixedTokenClient } = require('../../../testSupport/supabaseTestClient.js');
+const { createFreshUser, RESERVED_DAILY_SPEND_DATE, assertReservedDateEmpty } = require('../../../testSupport/supabaseTestFixtures.js');
+
 const SUPABASE_MIGRATIONS_DIR = join(process.cwd(), 'supabase', 'migrations');
 // Compare the target catalog with this checkout's complete deployable chain.
 // Discovering filenames also accounts for independently prepared migrations
@@ -119,13 +125,13 @@ async function signInAsUser(createClient, adminClient, email) {
   const userClient = createClient(TEST_URL, TEST_ANON_KEY, {
     auth: { persistSession: false },
   });
-  const { error: verifyError } = await userClient.auth.verifyOtp({
+  const { data: verified, error: verifyError } = await userClient.auth.verifyOtp({
     type: 'magiclink',
     token_hash: tokenHash,
   });
   if (verifyError) throw verifyError;
 
-  return userClient;
+  return createFixedTokenClient(verified?.session?.access_token);
 }
 
 const describeOrSkip = hasInfra ? describe : describe.skip;
@@ -137,57 +143,37 @@ describeOrSkip('Suite A — Migration + RLS integration', () => {
   let userAId;
   let userBId;
 
-  const dailySpendTestDate = new Date().toISOString().split('T')[0];
+  const dailySpendTestDate = RESERVED_DAILY_SPEND_DATE;
+  let dailySpendAttempted = false;
 
   beforeAll(async () => {
-    const { createClient } = await import('@supabase/supabase-js');
+    const { createClient } = await import('../../../testSupport/supabaseTestClient.js');
 
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
     });
 
-    // Create or retrieve test users via the admin API
-    const adminAuth = serviceClient.auth.admin;
-
-    // Create test users without passwords (project uses OAuth in normal use).
-    // createUser is idempotent-ish: returns an error on conflict, in which case
-    // we look the user up via listUsers below.
-    const { data: uaData } = await adminAuth.createUser({
-      email: USER_A_EMAIL,
-      email_confirm: true,
-    });
-    userAId = uaData?.user?.id;
-
-    const { data: ubData } = await adminAuth.createUser({
-      email: USER_B_EMAIL,
-      email_confirm: true,
-    });
-    userBId = ubData?.user?.id;
-
-    // If users already exist (re-run), look them up
-    if (!userAId || !userBId) {
-      const { data } = await adminAuth.listUsers();
-      userAId = userAId || data?.users?.find((u) => u.email === USER_A_EMAIL)?.id;
-      userBId = userBId || data?.users?.find((u) => u.email === USER_B_EMAIL)?.id;
-    }
+    // Require fresh A/B creation; a successful A remains registered if B fails.
+    userAId = (await createFreshUser(serviceClient, USER_A_EMAIL)).id;
+    userBId = (await createFreshUser(serviceClient, USER_B_EMAIL)).id;
 
     // Sign in as each user via admin-generated magic links (no passwords).
     clientA = await signInAsUser(createClient, serviceClient, USER_A_EMAIL);
     clientB = await signInAsUser(createClient, serviceClient, USER_B_EMAIL);
-  });
+  }, 90_000);
 
   afterAll(async () => {
     if (!serviceClient) return;
 
     const userIds = [userAId, userBId].filter(Boolean);
     await runIntegrationCleanup([
-      {
+      ...(dailySpendAttempted ? [{
         label: 'daily spend test date',
         cleanup: () => serviceClient
           .from('daily_spend')
           .delete()
           .eq('date', dailySpendTestDate),
-      },
+      }] : []),
       ...(userIds.length > 0
         ? [
             {
@@ -493,15 +479,8 @@ describeOrSkip('Suite A — Migration + RLS integration', () => {
   // -------------------------------------------------------------------------
 
   test('A12: daily_spend date column stores UTC date regardless of client timezone', async () => {
-    await runIntegrationCleanup([
-      {
-        label: 'daily spend test date',
-        cleanup: () => serviceClient
-          .from('daily_spend')
-          .delete()
-          .eq('date', dailySpendTestDate),
-      },
-    ]);
+    await assertReservedDateEmpty(serviceClient);
+    dailySpendAttempted = true;
 
     const { error } = await serviceClient.from('daily_spend').insert({
       date: dailySpendTestDate,

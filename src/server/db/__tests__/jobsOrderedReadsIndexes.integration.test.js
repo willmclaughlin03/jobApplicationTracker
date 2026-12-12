@@ -232,14 +232,14 @@ describeOrSkip('Suite J - Jobs ordered-read index integration', () => {
   }
 
   beforeAll(async () => {
-    const { createClient } = await import('@supabase/supabase-js');
+    const { createClient } = await import('../../../testSupport/supabaseTestClient.js');
 
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
     });
 
     await ensureJobsOrderedReadsMigrationsApplied();
-  });
+  }, 240_000);
 
   test('J1: ordered-read migration files exist', () => {
     expect(existsSync(join(MIGRATIONS_DIR, JOBS_ORDERED_READS_MIGRATION_FILE))).toBe(true);

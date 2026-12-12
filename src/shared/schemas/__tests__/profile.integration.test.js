@@ -27,6 +27,9 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import { UserProfile } from '../profile.js';
 
+// Multi-request setup/tests need more than the individual 10s transport deadline.
+jest.setTimeout(60_000);
+
 const {
   TEST_SUPABASE_ENV_NAMES,
   resolveDestructiveIntegrationEnvironment,
@@ -169,7 +172,7 @@ describeOrSkip('Suite B — Block 2: DB round-trip (requires TEST_SUPABASE_URL +
   beforeAll(async () => {
     // Dynamically import to avoid module-level failures when env vars are absent.
     // Uses the service role key for test setup (bypasses RLS — test-only).
-    const { createClient } = await import('@supabase/supabase-js');
+    const { createClient } = await import('../../../testSupport/supabaseTestClient.js');
     supabase = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
     });
