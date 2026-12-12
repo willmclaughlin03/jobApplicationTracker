@@ -19,8 +19,9 @@ const recordSchema = intentSchema.extend({ state: z.enum(['may_dispatch', 'respo
 const outcomeSchema = z.object({ state: z.enum(['response_completed', 'ambiguous']), observedId: uuid.nullable() }).strict();
 const owners = new WeakMap();
 const permits = new WeakMap();
-// Retain claims by journal scope for this offline core's lifetime, including across policy/store wrappers.
-// This fences unused local permits only; it cannot settle dispatched work or exclude live writers.
+// Retain work fences by journal scope even when a proven non-writing conflict releases a recovery claim.
+// These fence unused local permits only; they cannot settle dispatched work or exclude live writers.
+const workFences = new Set();
 const recoveryClaims = new Set();
 
 /** Create the private store scope; attribution is matched exactly on every load and CAS. */
@@ -125,7 +126,9 @@ async function storeCall(policy, deadline, action, validate) {
  * compareAndSwap({scope,expectedRevision,snapshot}) MUST atomically persist the entire validated
  * snapshot, enforce exclusive scope ownership, and ACK {acknowledged:true,revision}. No adapter
  * is implemented here; mocks cannot qualify durability, access control, or cross-run exclusivity.
- * Reservations and recovery claims are never released. A restarted controller cannot mint a
+ * Reservations and successful/ambiguous recovery claims are never released. Only a validated,
+ * timely ACK {acknowledged:false,revision} proves a non-writing conflict and releases the claim.
+ * Work remains fenced after any recovery attempt. A restarted controller cannot mint a
  * dispatch permit for an existing record, including the persisted-before-send crash window.
  */
 async function createSupabaseIntegrationOwnership({ policy, store }) {
@@ -139,7 +142,7 @@ async function createSupabaseIntegrationOwnership({ policy, store }) {
     /** Request one complete bounded journal; pagination/truncation must fail in the adapter. */
     () => load({ scope, maxRecords: policy.ownership.maxRecords, maxBytes: policy.ownership.maxBytes })
   )).value);
-  if (snapshot.recoveryClaimed) recoveryClaims.add(scopeKey);
+  if (snapshot.recoveryClaimed) { workFences.add(scopeKey); recoveryClaims.add(scopeKey); }
   const state = { poisoned: false, busy: false, scopeKey, policy };
 
   /** Preserve the original CAS deadline through publication and permit issuance; late persisted writes require reload. */
@@ -155,14 +158,23 @@ async function createSupabaseIntegrationOwnership({ policy, store }) {
     const updated = validateSnapshot(policy, { ...next, revision: snapshot.revision + 1 });
     state.busy = true;
     try {
+      let ack;
       const acknowledged = await storeCall(policy, deadline,
         /** CAS prevents competing restored controllers from both acknowledging the same revision. */
         () => compareAndSwap({ scope, expectedRevision: snapshot.revision, snapshot: updated }),
         /** Validate the complete ACK while the original store-call deadline still applies. */
-        (ack) => parseBoundary(z.object({ acknowledged: z.literal(true),
-          revision: z.literal(updated.revision) }).strict(), ack, 'store_failed')
+        (value) => { ack = parseBoundary(z.discriminatedUnion('acknowledged', [
+          z.object({ acknowledged: z.literal(true), revision: z.literal(updated.revision) }).strict(),
+          z.object({ acknowledged: z.literal(false),
+            revision: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER - 1) }).strict(),
+        ]), value, 'store_failed'); }
       );
       checkAcknowledgement(acknowledged.deadline);
+      if (!ack.acknowledged) {
+        // A timely, validated conflict did not persist recovery; keep the work fence and poison this stale controller.
+        if (updated.recoveryClaimed && !snapshot.recoveryClaimed) recoveryClaims.delete(scopeKey);
+        throw boundaryError('store_failed');
+      }
       snapshot = updated;
       return acknowledged.deadline;
     } catch { state.poisoned = true; throw boundaryError('store_failed'); }
@@ -175,7 +187,7 @@ async function createSupabaseIntegrationOwnership({ policy, store }) {
     if (!canonical || state.poisoned || state.busy) throw boundaryError('invalid_ownership');
     const resource = policy.resources.find(/** Bind recovery operations to this record's resource allowlist. */ (r) => r.id === record.resourceId);
     if (phase === 'work') {
-      if (recoveryClaims.has(scopeKey) || operationId !== record.operationId || record.state !== 'may_dispatch') {
+      if (workFences.has(scopeKey) || operationId !== record.operationId || record.state !== 'may_dispatch') {
         throw boundaryError('invalid_ownership');
       }
     } else if (phase !== 'cleanup' || !snapshot.recoveryClaimed
@@ -189,7 +201,7 @@ async function createSupabaseIntegrationOwnership({ policy, store }) {
 
   /** Persist exact fixture intent before any mutation; conflicting or consumed selectors cannot be reused. */
   async function reserve(input) {
-    if (recoveryClaims.has(scopeKey)) throw boundaryError('reservation_consumed');
+    if (workFences.has(scopeKey)) throw boundaryError('reservation_consumed');
     const intent = parseBoundary(intentSchema, input, 'invalid_ownership');
     const { deadline, operation } = selectOperation(policy, intent.suiteId, intent.operationId, 'work');
     const resource = policy.resources.find(/** Use the approved operation's exact recovery container. */ (r) => r.id === operation.resourceId);
@@ -207,7 +219,7 @@ async function createSupabaseIntegrationOwnership({ policy, store }) {
   async function recordOutcome(permit, input) {
     const entry = permits.get(permit);
     if (!entry || entry.state !== state || !entry.used || entry.phase !== 'work'
-      || recoveryClaims.has(scopeKey)) throw boundaryError('invalid_ownership');
+      || workFences.has(scopeKey)) throw boundaryError('invalid_ownership');
     const outcome = parseBoundary(outcomeSchema, input, 'invalid_ownership');
     const existing = snapshot.records.find(/** Resolve the exact original reservation. */ (r) => r.id === entry.record.id);
     if (existing.state !== 'may_dispatch') throw boundaryError('reservation_consumed');
@@ -227,6 +239,7 @@ async function createSupabaseIntegrationOwnership({ policy, store }) {
   async function claimRecovery() {
     if (recoveryClaims.has(scopeKey)) throw boundaryError('reservation_consumed');
     // Fence local work before CAS: even an ambiguous claim may already have persisted.
+    workFences.add(scopeKey);
     recoveryClaims.add(scopeKey);
     await commit({ ...snapshot, recoveryClaimed: true }, policy.deadlineAt);
     return { records: snapshot.records, issue };
@@ -241,7 +254,7 @@ async function createSupabaseIntegrationOwnership({ policy, store }) {
 function consumeOwnershipPermit(permit, policy, suiteId, operationId, phase) {
   const entry = permits.get(permit);
   if (!entry || entry.state.policy !== policy || entry.state.poisoned || entry.state.busy
-    || (phase === 'work' && recoveryClaims.has(entry.state.scopeKey))
+    || (phase === 'work' && workFences.has(entry.state.scopeKey))
     || entry.phase !== phase || entry.operationId !== operationId || entry.record.suiteId !== suiteId) {
     throw boundaryError('invalid_ownership');
   }

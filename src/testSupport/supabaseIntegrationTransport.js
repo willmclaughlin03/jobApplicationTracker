@@ -5,7 +5,8 @@ const { consumeOwnershipPermit } = require('./supabaseIntegrationOwnership');
 const requestSchema = z.object({ target: z.string().max(256), suiteId: z.string().max(64),
   operationId: z.string().max(64), body: z.string() }).strict();
 const cleanupChannels = new WeakMap();
-const controlledPolicies = new WeakSet();
+// Retain counters and closure by approved journal scope for this offline core's lifetime.
+const controlledRuns = new Map();
 const MAX_EMPTY_READS = 64;
 
 /** Initialize numeric counters only; no private request, response or provider object is retained here. */
@@ -30,20 +31,28 @@ function cancelReader(reader) {
  * not from unchecked body fields; this library cannot police arbitrary injected code.
  * inspect(bytes) is an optional trusted, synchronous PRIVATE decoder; its return value is
  * discarded. Public results contain only fixed labels/counts. Bytes do not prove billed usage.
- * A validated policy admits one controller; recreating it cannot reset read reservations.
+ * A validated policy admits one controller; revalidated copies share their approved run's counters
+ * and phase closure. The same run scope cannot replace its originally admitted policy contract.
  */
 function createSupabaseIntegrationTransport({ policy, transport }) {
   policyNow(policy);
   if (typeof transport?.send !== 'function' || transport.target !== policy.target.origin
     || transport.retries !== 0 || transport.redirect !== 'error') throw boundaryError('invalid_input');
-  if (controlledPolicies.has(policy)) throw boundaryError('invalid_input');
-  controlledPolicies.add(policy);
+  const scopeKey = JSON.stringify([policy.runId, policy.sourceSha, policy.approvalRevision, policy.target.revision]);
+  let run = controlledRuns.get(scopeKey);
+  if (!run) {
+    const phases = { work: { stats: counters(), active: new Set(), closed: false },
+      cleanup: { stats: counters(), active: new Set(), closed: false } };
+    const suites = new Map();
+    for (const suite of policy.suites) suites.set(suite.id, { work: counters(), cleanup: counters() });
+    run = { policy, policies: new WeakSet(), phases, suites };
+    controlledRuns.set(scopeKey, run);
+  }
+  if (run.policies.has(policy) || JSON.stringify(run.policy) !== JSON.stringify(policy)) throw boundaryError('invalid_input');
+  run.policies.add(policy);
   const selectedSend = transport.send;
   const send = selectedSend.bind(transport);
-  const phases = { work: { stats: counters(), active: new Set(), closed: false },
-    cleanup: { stats: counters(), active: new Set(), closed: false } };
-  const suites = new Map();
-  for (const suite of policy.suites) suites.set(suite.id, { work: counters(), cleanup: counters() });
+  const { phases, suites } = run;
 
   /** Require the originally selected transport contract immediately before every actual dispatch. */
   function targetMatches() {

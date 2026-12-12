@@ -312,6 +312,64 @@ describe('durable intent contract', /** Test persistence and reconstruction with
       expect(store.snapshot().records[0].state).toBe('may_dispatch');
     });
 
+  test('a non-writing recovery conflict permits a fresh claim while retaining the work fence',
+    /** A stale CAS must not consume cleanup, reopen work, or allow reuse of the failed controller. */ async () => {
+      const { policy } = context();
+      const store = memoryStore(policy);
+      const stale = await createSupabaseIntegrationOwnership({ policy, store });
+      const writer = await createSupabaseIntegrationOwnership({ policy, store });
+      const used = await writer.reserve(authIntent());
+      const unused = await writer.reserve(authIntent(2));
+      consumeOwnershipPermit(used, policy, 'suite_a', 'auth_identity_create', 'work');
+      const pending = expect(claimSupabaseIntegrationRecovery(stale, policy)).rejects.toThrow('store_failed');
+      await expect(claimSupabaseIntegrationRecovery(writer, policy)).rejects.toThrow('reservation_consumed');
+      await pending;
+      expect(store.snapshot()).toMatchObject({ revision: 2, recoveryClaimed: false });
+      expect(stale.summary().available).toBe(false);
+      await expect(claimSupabaseIntegrationRecovery(stale, policy)).rejects.toThrow('invalid_recovery');
+      expect(/** A rejected recovery CAS must still revoke every unused work permit for the scope. */
+        () => consumeOwnershipPermit(unused, policy, 'suite_a', 'auth_identity_create', 'work')).toThrow('invalid_ownership');
+      await expect(writer.reserve(authIntent(3))).rejects.toThrow('reservation_consumed');
+      await expect(writer.recordOutcome(used, { state: 'ambiguous', observedId: null })).rejects.toThrow('invalid_ownership');
+      const restoredPolicy = validateSupabaseIntegrationPolicy(policy, /** Revalidate the same approved journal scope. */ () => 1000);
+      const restored = await createSupabaseIntegrationOwnership({ policy: restoredPolicy, store: { ...store } });
+      await expect(restored.reserve(authIntent(3))).rejects.toThrow('reservation_consumed');
+      const claim = await claimSupabaseIntegrationRecovery(restored, restoredPolicy);
+      expect(claim.records).toHaveLength(2);
+      expect(store.snapshot()).toMatchObject({ revision: 3, recoveryClaimed: true });
+      await expect(claimSupabaseIntegrationRecovery(
+        await createSupabaseIntegrationOwnership({ policy: restoredPolicy, store }), restoredPolicy
+      )).rejects.toThrow('reservation_consumed');
+      expect(store.compareAndSwap).toHaveBeenCalledTimes(4);
+    });
+
+  test.each(['rejection', 'malformed', 'late_conflict', 'timeout'])('retains recovery consumption after an ambiguous %s',
+    /** Only a validated, timely non-writing rejection can release a claim; uncertainty keeps work fenced too. */ async (kind) => {
+      jest.useFakeTimers();
+      const { policy, setNow } = context();
+      const store = memoryStore(policy);
+      const writer = await createSupabaseIntegrationOwnership({ policy, store });
+      const permit = await writer.reserve(authIntent());
+      const claimant = await createSupabaseIntegrationOwnership({ policy, store });
+      let resolve;
+      store.compareAndSwap.mockImplementationOnce(/** Model ambiguous store outcomes without changing the saved journal. */ async () => {
+        if (kind === 'rejection') throw new Error('private-sentinel');
+        if (kind === 'malformed') return { acknowledged: false, revision: 'private-sentinel' };
+        if (kind === 'late_conflict') { setNow(1100); return { acknowledged: false, revision: 2 }; }
+        return new Promise(/** Hold the result until after the request has timed out locally. */ (yes) => { resolve = yes; });
+      });
+      const pending = expect(claimSupabaseIntegrationRecovery(claimant, policy)).rejects.toThrow('store_failed');
+      if (kind === 'timeout') await jest.advanceTimersByTimeAsync(101);
+      await pending;
+      if (resolve) { resolve({ acknowledged: false, revision: 2 }); await jest.advanceTimersByTimeAsync(0); }
+      const restored = await createSupabaseIntegrationOwnership({ policy, store });
+      await expect(claimSupabaseIntegrationRecovery(restored, policy)).rejects.toThrow('reservation_consumed');
+      expect(/** Even a newly loaded controller cannot revive outstanding work after an ambiguous recovery. */
+        () => consumeOwnershipPermit(permit, policy, 'suite_a', 'auth_identity_create', 'work')).toThrow('invalid_ownership');
+      expect(store.compareAndSwap).toHaveBeenCalledTimes(2);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
   test('cannot bind two Auth identities to the same observed owner', /** Conflicting returned IDs must retain uncertainty instead of enabling broad owner cleanup. */ async () => {
     const { policy } = context();
     const ownership = await createSupabaseIntegrationOwnership({ policy, store: memoryStore(policy) });

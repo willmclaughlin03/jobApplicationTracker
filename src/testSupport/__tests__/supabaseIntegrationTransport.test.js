@@ -1,4 +1,5 @@
 const { context } = require('../supabaseIntegrationTestFixtures');
+const { validateSupabaseIntegrationPolicy } = require('../supabaseIntegrationPolicy');
 
 const { createSupabaseIntegrationTransport } = require('../supabaseIntegrationTransport');
 
@@ -227,6 +228,66 @@ describe('bounded injected Supabase transport', /** Exercise observable cancella
     expect(send).toHaveBeenCalledTimes(1);
     expect(runner.summary().cleanup).toMatchObject({ reserved: 0, closed: false });
   });
+
+  test('revalidated policies share work and cleanup counters while distinct runs stay independent',
+    /** Recreating policy objects must preserve reservations and closure for the approved run. */ async () => {
+      const { policy } = context(/** Leave a single work request to expose a reset allowance. */
+        (p) => { p.budgets.work.requests = p.suites[0].budgets.work.requests = 1; });
+      const send = jest.fn(/** Complete synthetic requests without contacting a provider. */ async () => response());
+      const runner = channel(policy, send);
+      expect((await runner.work.request(request(policy))).ok).toBe(true);
+      const restoredPolicy = validateSupabaseIntegrationPolicy(policy, /** Retain the approved scope with a new policy identity. */ () => 1000);
+      const restored = channel(restoredPolicy, send);
+      expect(restored.summary()).toEqual(runner.summary());
+      expect(await restored.work.request(request(restoredPolicy))).toMatchObject({ code: 'resource_bound', admitted: false });
+      expect(runner.summary().work).toMatchObject({ reserved: 1, closed: true });
+      expect(await runner.work.request(request(policy))).toMatchObject({ code: 'closed', admitted: false });
+      const ownership = await createSupabaseIntegrationOwnership({ policy, store: memoryStore(policy) });
+      await ownership.reserve(authIntent());
+      const { claimSupabaseIntegrationRecovery } = require('../supabaseIntegrationOwnership');
+      const claim = await claimSupabaseIntegrationRecovery(ownership, policy);
+      const permit = claim.issue(claim.records[0], 'cleanup', 'auth_identity_lookup');
+      expect((await runner.cleanup.request({ ...request(policy), operationId: 'auth_identity_lookup' }, { permit })).ok).toBe(true);
+      expect(restored.summary()).toEqual(runner.summary());
+      expect(restored.summary().cleanup).toMatchObject({ reserved: 1, completed: 1, closed: false });
+      const { policy: otherPolicy } = context();
+      const independent = channel(otherPolicy, send);
+      expect(independent.summary().work.reserved).toBe(0);
+      expect((await independent.work.request(request(otherPolicy))).ok).toBe(true);
+      expect(independent.summary().cleanup.reserved).toBe(0);
+      expect(send).toHaveBeenCalledTimes(3);
+    });
+
+  test('revalidated policies share active concurrency reservations',
+    /** A second wrapper cannot dispatch while the approved run's sole active slot is occupied. */ async () => {
+      const { policy } = context(/** Allow multiple requests but only one concurrent dispatch. */
+        (p) => { p.budgets.work.concurrency = p.suites[0].budgets.work.concurrency = 1; });
+      const restoredPolicy = validateSupabaseIntegrationPolicy(policy, /** Recreate only policy identity, preserving all limits. */ () => 1000);
+      const send = jest.fn(/** Return a complete response if shared cancellation has not stopped dispatch. */ async () => response());
+      const runner = channel(policy, send);
+      const restored = channel(restoredPolicy, send);
+      const pending = runner.work.request(request(policy));
+      expect(restored.summary().work.active).toBe(1);
+      expect(await restored.work.request(request(restoredPolicy))).toMatchObject({ code: 'resource_bound', admitted: false });
+      await pending;
+      expect(runner.summary()).toEqual(restored.summary());
+      expect(runner.summary().work).toMatchObject({ reserved: 1, active: 0, closed: true });
+      expect(send).not.toHaveBeenCalled();
+    });
+
+  test('rejects changed allowances under an already controlled approved scope',
+    /** Revalidation cannot widen the original run contract while retaining its approval identity. */ async () => {
+      const { policy } = context(/** Pin one work request in the original controller. */
+        (p) => { p.budgets.work.requests = p.suites[0].budgets.work.requests = 1; });
+      const send = jest.fn();
+      channel(policy, send);
+      const changed = copy(policy);
+      changed.budgets.work.requests = changed.suites[0].budgets.work.requests = 2;
+      const changedPolicy = validateSupabaseIntegrationPolicy(changed, /** Keep the synthetic clock within approval. */ () => 1000);
+      expect(/** Reject altered approval contents before allocating any additional capacity. */
+        () => channel(changedPolicy, send)).toThrow('invalid_input');
+      expect(send).not.toHaveBeenCalled();
+    });
 
   test.each(['listener', 'timer'])('does not queue a send after %s setup fails',
     /** Setup errors must be synchronous to admission so a rejected race cannot still dispatch. */ async (stage) => {
