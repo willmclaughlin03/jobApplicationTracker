@@ -363,16 +363,22 @@ describe('bounded decoded transport and independent recovery', () => {
   });
 
   it('times out an abort-ignoring request without retrying it', async () => {
-    jest.useFakeTimers();
+    // Fake timers replace the Date.now spy; keep approval valid independently of the host date.
+    jest.useFakeTimers({ now: NOW });
     try {
       const fetchImpl = jest.fn(() => new Promise(() => {}));
       const transport = createRecoveryTransport(fixturePolicy(), { fetchImpl });
       const operation = transport.send({ path: ['pipeline'], body: Array.from({ length: 32 }, () => ['exists', 'synthetic']),
         signal: new AbortController().signal });
       const assertion = expect(operation).rejects.toThrow('request_unverified');
-      await jest.advanceTimersByTimeAsync(1500);
+      await jest.advanceTimersByTimeAsync(1499);
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(fetchImpl.mock.calls[0][1].signal.aborted).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
       await assertion;
       expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(fetchImpl.mock.calls[0][1].signal.aborted).toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
     } finally { jest.useRealTimers(); }
   });
 });
