@@ -34,6 +34,10 @@
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
 
+const { createFixedTokenClient } = require('../../../testSupport/supabaseTestClient.js');
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('billing');
+
 const MIGRATIONS_DIR = join(process.cwd(), 'migrations');
 
 const {
@@ -419,13 +423,13 @@ async function signInAsUser(createClient, adminClient, email) {
     auth: { persistSession: false },
   });
 
-  const { error: verifyError } = await userClient.auth.verifyOtp({
+  const { data: verified, error: verifyError } = await userClient.auth.verifyOtp({
     type: 'magiclink',
     token_hash: tokenHash,
   });
   if (verifyError) throw verifyError;
 
-  return userClient;
+  return createFixedTokenClient(verified?.session?.access_token);
 }
 
 /**
@@ -1284,22 +1288,10 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     assertInstalledBillingShape(installedShape);
   }
 
-  async function createTempUser(prefix) {
-    const email = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`;
-    const { data, error } = await serviceClient.auth.admin.createUser({
-      email,
-      email_confirm: true,
-    });
-
-    if (error) throw error;
-
-    const tempUserId = data?.user?.id;
-    if (!tempUserId) {
-      throw new Error(`createUser returned no id for ${email}`);
-    }
-
-    cleanupUserIds.add(tempUserId);
-    return tempUserId;
+  /** Create one fresh slot and register its ID before any billing setup can fail. */
+  async function createTempUser() {
+    const user = await createFreshUser(serviceClient, fixtures.nextEmail(), cleanupUserIds);
+    return user.id;
   }
 
   async function ensureBillingCustomer(userId, extraFields = {}) {
@@ -1390,9 +1382,9 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
 
   // All setup SQL (including migration/catalog/reload helpers) uses execSql's
   // 10s request deadline. Allow both three-attempt probes plus setup/auth/cleanup
-  // headroom; individual tests stay at 30s.
+  // headroom; individual tests stay at 30s. Jest does not cancel I/O.
   beforeAll(async () => {
-    const { createClient } = await import('@supabase/supabase-js');
+    const { createClient } = await import('../../../testSupport/supabaseTestClient.js');
 
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
@@ -1404,25 +1396,9 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
       auth: { persistSession: false },
     });
 
-    const adminAuth = serviceClient.auth.admin;
-
-    const { data: uaData } = await adminAuth.createUser({
-      email: USER_A_EMAIL,
-      email_confirm: true,
-    });
-    userAId = uaData?.user?.id;
-
-    const { data: ubData } = await adminAuth.createUser({
-      email: USER_B_EMAIL,
-      email_confirm: true,
-    });
-    userBId = ubData?.user?.id;
-
-    if (!userAId || !userBId) {
-      const { data } = await adminAuth.listUsers();
-      userAId = userAId || data?.users?.find((user) => user.email === USER_A_EMAIL)?.id;
-      userBId = userBId || data?.users?.find((user) => user.email === USER_B_EMAIL)?.id;
-    }
+    // Require fresh A/B creation; a successful A remains registered if B fails.
+    userAId = (await createFreshUser(serviceClient, USER_A_EMAIL)).id;
+    userBId = (await createFreshUser(serviceClient, USER_B_EMAIL)).id;
 
     await ensureBillingMigrationsApplied();
     // Always install the final forward boundary after historical setup, as one
@@ -1460,7 +1436,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     await signInAsUser(createClient, serviceClient, USER_B_EMAIL);
 
     await clearBaselineRows();
-  }, 120_000);
+  }, 240_000);
 
   /**
    * Repeat the baseline's 8.1-second RPC after PostgREST loads the five-second
@@ -1563,7 +1539,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
           }]
         : []),
     ]);
-  });
+  }, 600_000);
 
   test('B1: local/session billing migrations through additive 027 exist in the repo-root migrations folder', () => {
     for (const filename of BILLING_MIGRATION_FILES) {
@@ -1945,8 +1921,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
   });
 
   test('B13: authenticated clients cannot read stripe_event_receipts', async () => {
-    const eventId = `evt_auth_blocked_${Date.now()}`;
-    cleanupEventIds.add(eventId);
+    const eventId = fixtures.event('auth-blocked', cleanupEventIds);
 
     const seed = await serviceClient.from('stripe_event_receipts').insert({
       event_id: eventId,
@@ -1965,7 +1940,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
   });
 
   test('B14: authenticated clients cannot insert into stripe_event_receipts', async () => {
-    const eventId = `evt_auth_insert_${Date.now()}`;
+    const eventId = fixtures.event('auth-insert', cleanupEventIds);
 
     const insertAttempt = await clientA.from('stripe_event_receipts').insert({
       event_id: eventId,
@@ -1987,8 +1962,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
   });
 
   test('B15: authenticated clients cannot update or delete stripe_event_receipts', async () => {
-    const eventId = `evt_auth_write_blocked_${Date.now()}`;
-    cleanupEventIds.add(eventId);
+    const eventId = fixtures.event('auth-write-blocked', cleanupEventIds);
 
     const seed = await serviceClient.from('stripe_event_receipts').insert({
       event_id: eventId,
@@ -2043,7 +2017,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
       await anonClient.from('billing_checkout_sessions').select('*')
     );
 
-    const eventId = `evt_anon_insert_${Date.now()}`;
+    const eventId = fixtures.event('anon-insert', cleanupEventIds);
     const insertAttempt = await anonClient.from('stripe_event_receipts').insert({
       event_id: eventId,
       event_type: 'customer.subscription.updated',
@@ -2130,8 +2104,16 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
   });
 
   test('B21: stripe_event_receipts rejects malformed ids, invalid results, and overlong event types', async () => {
+    // Preserve the empty-suffix constraint case without deleting an unexplained prior row.
+    const malformedEventId = 'evt_';
+    const existing = await serviceClient.from('stripe_event_receipts')
+      .select('event_id').eq('event_id', malformedEventId).limit(1);
+    if (existing.error || !Array.isArray(existing.data) || existing.data.length !== 0) {
+      throw new Error('Reserved malformed event identity is not empty; manual review required.');
+    }
+    cleanupEventIds.add(malformedEventId);
     const malformedId = await serviceClient.from('stripe_event_receipts').insert({
-      event_id: 'evt_',
+      event_id: malformedEventId,
       event_type: 'customer.subscription.created',
       livemode: false,
       stripe_event_created: new Date().toISOString(),
@@ -2140,8 +2122,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     expect(malformedId.error).toBeTruthy();
     expect(buildPermissionMessage(malformedId.error)).toMatch(/check|constraint|23514/i);
 
-    const invalidResultEventId = `evt_invalid_result_${Date.now()}`;
-    cleanupEventIds.add(invalidResultEventId);
+    const invalidResultEventId = fixtures.event('invalid-result', cleanupEventIds);
 
     const invalidResult = await serviceClient.from('stripe_event_receipts').insert({
       event_id: invalidResultEventId,
@@ -2153,8 +2134,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     expect(invalidResult.error).toBeTruthy();
     expect(buildPermissionMessage(invalidResult.error)).toMatch(/check|constraint|23514/i);
 
-    const overlongTypeEventId = `evt_overlong_${Date.now()}`;
-    cleanupEventIds.add(overlongTypeEventId);
+    const overlongTypeEventId = fixtures.event('overlong', cleanupEventIds);
 
     const overlongType = await serviceClient.from('stripe_event_receipts').insert({
       event_id: overlongTypeEventId,
@@ -2341,8 +2321,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
   });
 
   test('B26: service role can insert, select, and delete stripe_event_receipts', async () => {
-    const eventId = `evt_service_${Date.now()}`;
-    cleanupEventIds.add(eventId);
+    const eventId = fixtures.event('service', cleanupEventIds);
 
     const insert = await serviceClient.from('stripe_event_receipts').insert({
       event_id: eventId,
@@ -2379,12 +2358,11 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     expect(selectAfterDeleteError).toBeNull();
     expect(afterDeleteRows).toHaveLength(0);
 
-    cleanupEventIds.delete(eventId);
+    // Retain the attempted identity through teardown even after an observed delete.
   });
 
   test('B27: merge_stripe_event_receipt claims processing, retries failed rows, and preserves terminal success rows', async () => {
-    const eventId = `evt_rpc_merge_${Date.now()}`;
-    cleanupEventIds.add(eventId);
+    const eventId = fixtures.event('rpc-merge', cleanupEventIds);
     const eventEnvelope = {
       p_event_id: eventId,
       p_event_type: 'invoice.payment_failed',
@@ -2466,8 +2444,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
   });
 
   test('B27a: merge_stripe_event_receipt rejects same-id envelope mismatches', async () => {
-    const eventId = `evt_rpc_mismatch_${Date.now()}`;
-    cleanupEventIds.add(eventId);
+    const eventId = fixtures.event('rpc-mismatch', cleanupEventIds);
 
     const recorded = await callServiceBillingRpc(STRIPE_EVENT_RECEIPT_MERGE_FUNCTION, {
       p_event_id: eventId,
@@ -3172,8 +3149,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
 
     await ensureBillingCustomer(rpcUserId);
 
-    const eventId = `evt_rpc_permissions_service_${Date.now()}`;
-    cleanupEventIds.add(eventId);
+    const eventId = fixtures.event('rpc-permissions-service', cleanupEventIds);
 
     const mergeReceipt = await callServiceBillingRpc(STRIPE_EVENT_RECEIPT_MERGE_FUNCTION, {
       p_event_id: eventId,
@@ -3222,7 +3198,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     await ensureBillingCustomer(rpcUserId);
 
     const mergeReceipt = await callBillingRpc(clientA, STRIPE_EVENT_RECEIPT_MERGE_FUNCTION, {
-      p_event_id: `evt_rpc_permissions_auth_${Date.now()}`,
+      p_event_id: fixtures.event('rpc-permissions-auth', cleanupEventIds),
       p_event_type: 'customer.subscription.updated',
       p_livemode: false,
       p_stripe_event_created: '2030-01-10T00:00:00.000Z',
@@ -3263,7 +3239,7 @@ describeOrSkip('Suite B - Billing migration + RLS integration', () => {
     await ensureBillingCustomer(rpcUserId);
 
     const mergeReceipt = await callBillingRpc(anonClient, STRIPE_EVENT_RECEIPT_MERGE_FUNCTION, {
-      p_event_id: `evt_rpc_permissions_anon_${Date.now()}`,
+      p_event_id: fixtures.event('rpc-permissions-anon', cleanupEventIds),
       p_event_type: 'customer.subscription.updated',
       p_livemode: false,
       p_stripe_event_created: '2030-01-10T00:00:00.000Z',

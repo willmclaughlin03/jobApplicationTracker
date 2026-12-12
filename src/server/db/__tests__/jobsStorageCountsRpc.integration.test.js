@@ -13,6 +13,10 @@ import {
   JOB_STORAGE_STATES,
 } from '../../../shared/constants/storage.js';
 
+const { createFixedTokenClient } = require('../../../testSupport/supabaseTestClient.js');
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('counts');
+
 const MIGRATIONS_DIR = join(process.cwd(), 'migrations');
 const JOBS_STORAGE_MIGRATION_FILE = '016_jobs_storage_state_boundary.sql';
 const JOBS_STORAGE_COUNTS_MIGRATION_FILE = '021_jobs_storage_counts_rpc.sql';
@@ -310,26 +314,12 @@ describeOrSkip('Suite I - Jobs storage-count RPC integration', () => {
    * Purpose: owner-scoped count assertions need isolated users and cleanup
    * must remove test users after their jobs are deleted.
    *
-   * @param {string} prefix Email/local-part prefix.
+   * Uses the next deterministic run/suite/Auth slot before dispatch.
    * @returns {Promise<{id: string, email: string}>} Created user identity.
    */
-  async function createTempUser(prefix) {
-    const email = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.test`;
-    const { data, error } = await serviceClient.auth.admin.createUser({
-      email,
-      password: `Test-${Date.now()}!`,
-      email_confirm: true,
-    });
-
-    if (error) throw error;
-
-    const userId = data?.user?.id;
-    if (!userId) {
-      throw new Error(`createUser returned no id for ${email}`);
-    }
-
-    cleanupUserIds.add(userId);
-    return { id: userId, email };
+  async function createTempUser() {
+    const user = await createFreshUser(serviceClient, fixtures.nextEmail(), cleanupUserIds);
+    return user;
   }
 
   /**
@@ -357,13 +347,13 @@ describeOrSkip('Suite I - Jobs storage-count RPC integration', () => {
       auth: { persistSession: false },
     });
 
-    const { error: verifyError } = await userClient.auth.verifyOtp({
+    const { data: verified, error: verifyError } = await userClient.auth.verifyOtp({
       type: 'magiclink',
       token_hash: tokenHash,
     });
     if (verifyError) throw verifyError;
 
-    return userClient;
+    return createFixedTokenClient(verified?.session?.access_token);
   }
 
   /**
@@ -385,7 +375,7 @@ describeOrSkip('Suite I - Jobs storage-count RPC integration', () => {
   }
 
   beforeAll(async () => {
-    ({ createClient } = await import('@supabase/supabase-js'));
+    ({ createClient } = await import('../../../testSupport/supabaseTestClient.js'));
 
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
@@ -395,7 +385,7 @@ describeOrSkip('Suite I - Jobs storage-count RPC integration', () => {
     });
 
     await ensureJobsStorageCountsMigrationsApplied();
-  });
+  }, 240_000);
 
   /** Attempt Suite I's recorded jobs and Auth users without touching billing rows. */
   afterAll(async () => {
@@ -403,7 +393,7 @@ describeOrSkip('Suite I - Jobs storage-count RPC integration', () => {
       suiteLabel: 'Suite I',
       includeBilling: false,
     });
-  });
+  }, 600_000);
 
   test('I1: storage-count migration file exists and RPC remains service-role only', async () => {
     expect(existsSync(join(MIGRATIONS_DIR, JOBS_STORAGE_COUNTS_MIGRATION_FILE))).toBe(true);

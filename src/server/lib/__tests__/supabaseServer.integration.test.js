@@ -14,7 +14,13 @@
  * provider required.
  */
 
-const { createClient } = require('@supabase/supabase-js');
+// Multi-request setup/tests need more than the individual 10s transport deadline.
+jest.setTimeout(60_000);
+
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('server-auth');
+
+const { createClient } = require('../../../testSupport/supabaseTestClient.js');
 const {
   SUPABASE_TEST_PROJECT_REF_ENV_NAME,
   TEST_SUPABASE_ENV_NAMES,
@@ -44,7 +50,7 @@ const testSupabase = SKIP_INTEGRATION
 describe('supabaseServer integration tests', () => {
   let validToken;
   let testUserId;
-  const testEmail = `supabase-test-${Date.now()}@integration-test.local`;
+  let testEmail;
 
   beforeAll(async () => {
     if (SKIP_INTEGRATION) {
@@ -53,12 +59,8 @@ describe('supabaseServer integration tests', () => {
     }
 
     // Create a disposable test user via admin API
-    const { data: userData, error: createError } = await testSupabase.auth.admin.createUser({
-      email: testEmail,
-      email_confirm: true,
-    });
-    if (createError) throw new Error(`Test user creation failed: ${createError.message}`);
-    testUserId = userData.user.id;
+    testEmail = fixtures.nextEmail();
+    testUserId = (await createFreshUser(testSupabase, testEmail)).id;
 
     // Generate a magic link OTP and exchange it for a session to get an access token
     const { data: linkData, error: linkError } = await testSupabase.auth.admin.generateLink({

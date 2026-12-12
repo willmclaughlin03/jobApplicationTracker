@@ -31,7 +31,13 @@
  * - Malicious inputs: XSS identifiers, absurdly long keys, null bytes, unicode
  */
 
-const { createClient } = require('@supabase/supabase-js');
+// Multi-request setup/tests need more than the individual 10s transport deadline.
+jest.setTimeout(60_000);
+
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('rate-limit');
+
+const { createClient } = require('../../../testSupport/supabaseTestClient.js');
 const { createSharedRedisIntegration } = require('../../../testSupport/sharedRedisIntegration.js');
 const mockSharedRedis = createSharedRedisIntegration({
     runId: process.env.INTEGRATION_TEST_RUN_ID,
@@ -91,13 +97,7 @@ describeIntegration('rateLimit.js — integration (real Upstash)', () => {
             TEST_URL,
             TEST_SERVICE_KEY
         );
-        const testEmail = `ratelimit-test-${Date.now()}@integration-test.local`;
-        const { data, error } = await supabase.auth.admin.createUser({
-            email: testEmail,
-            email_confirm: true,
-        });
-        if (error) throw new Error(`Test user creation failed: ${error.message}`);
-        testUserId = data.user.id;
+        testUserId = (await createFreshUser(supabase, fixtures.nextEmail())).id;
         testRunSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     });
 

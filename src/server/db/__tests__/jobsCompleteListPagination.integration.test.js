@@ -12,6 +12,10 @@ import {
   JOB_STORAGE_STATES,
 } from '../../../shared/constants/storage.js';
 
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('pagination');
+const { runIntegrationCleanup } = require('../../../testSupport/integrationCleanup.js');
+
 const {
   TEST_SUPABASE_ENV_NAMES,
   resolveDescribeOrSkip,
@@ -45,30 +49,15 @@ describeOrSkip('Suite K - Complete jobs list pagination', () => {
   /**
    * Creates one isolated confirmed auth user for owner-scoped list evidence.
    *
-   * Uses `unique` to build a collision-resistant `email`, then requires the
+   * Reserves a deterministic run/suite/slot email, then requires the
    * returned `userId`. Side effect: registers that id in `cleanupUserIds` so
    * `afterAll` removes the user's job rows and auth account.
    *
    * @returns {Promise<{id: string, email: string}>} Created user identity.
    */
   async function createTempUser() {
-    const unique = Date.now() + '-' + Math.random().toString(36).slice(2, 8);
-    const email = 'complete-list-' + unique + '@example.test';
-    const { data, error } = await serviceClient.auth.admin.createUser({
-      email,
-      password: 'Test-' + Date.now() + '!',
-      email_confirm: true,
-    });
-
-    if (error) throw error;
-
-    const userId = data?.user?.id;
-    if (!userId) {
-      throw new Error('Complete-list createUser returned no id');
-    }
-
-    cleanupUserIds.add(userId);
-    return { id: userId, email };
+    const user = await createFreshUser(serviceClient, fixtures.nextEmail(), cleanupUserIds);
+    return user;
   }
 
   /**
@@ -119,13 +108,16 @@ describeOrSkip('Suite K - Complete jobs list pagination', () => {
    * references only; it does not create auth users or database rows.
    */
   beforeAll(async () => {
-    ({ createClient } = await import('@supabase/supabase-js'));
-    ({ getJobsByUserId } = await import('../../services/jobService.js'));
-    ({ getJobsCsvExportForUser } = await import('../../services/jobExportService.js'));
-
+    ({ createClient } = await import('../../../testSupport/supabaseTestClient.js'));
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
     });
+    // Bind before importing the real services; no application credential aliases.
+    jest.doMock('../../lib/supabaseServer.js',
+      /** Supply the validated test admin to the real service modules at import time. */
+      () => ({ supabaseAdmin: serviceClient }));
+    ({ getJobsByUserId } = await import('../../services/jobService.js'));
+    ({ getJobsCsvExportForUser } = await import('../../services/jobExportService.js'));
   });
 
   /**
@@ -138,30 +130,20 @@ describeOrSkip('Suite K - Complete jobs list pagination', () => {
   afterAll(async () => {
     if (!serviceClient) return;
 
-    const cleanupErrors = [];
-
-    for (const userId of cleanupUserIds) {
-      try {
-        const { error: jobsError } = await serviceClient
-          .from('jobs')
-          .delete()
-          .eq('user_id', userId);
-        if (jobsError) cleanupErrors.push(jobsError);
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-
-      try {
-        const { error: userError } = await serviceClient.auth.admin.deleteUser(userId);
-        if (userError) cleanupErrors.push(userError);
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-    }
-
-    if (cleanupErrors.length > 0) {
-      throw new AggregateError(cleanupErrors, 'Suite K fixture cleanup failed');
-    }
+    await runIntegrationCleanup([...cleanupUserIds].flatMap(
+      /** Keep owner-linked jobs before Auth deletion and report static labels only. */
+      (userId) => [
+      {
+        label: 'pagination jobs',
+        /** Delete only this successfully created owner's jobs through bounded fetch. */
+        cleanup: () => serviceClient.from('jobs').delete().eq('user_id', userId),
+      },
+      {
+        label: 'pagination auth user',
+        /** Attempt Auth cleanup even when this owner's job deletion failed. */
+        cleanup: () => serviceClient.auth.admin.deleteUser(userId),
+      },
+    ]));
   });
 
   /**

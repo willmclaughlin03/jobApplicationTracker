@@ -16,6 +16,9 @@ import {
 } from '../../../shared/constants/storage.js';
 import { STORAGE_STATUSES } from '../../../shared/constants/billing.js';
 
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('restore');
+
 const MIGRATIONS_DIR = join(process.cwd(), 'migrations');
 const JOBS_STORAGE_MIGRATION_FILE = '016_jobs_storage_state_boundary.sql';
 const JOBS_ATOMIC_CREATE_MIGRATION_FILE = '017_jobs_atomic_create_quota.sql';
@@ -257,25 +260,12 @@ describeOrSkip('Suite F - Jobs Premium restore integration', () => {
   /**
    * Create a temporary confirmed auth user for integration tests.
    *
-   * @param {string} prefix Email/local-part prefix.
+   * Uses the next deterministic run/suite/Auth slot before dispatch.
    * @returns {Promise<{id: string, email: string}>} Created user identity.
    */
-  async function createTempUser(prefix) {
-    const email = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`;
-    const { data, error } = await serviceClient.auth.admin.createUser({
-      email,
-      email_confirm: true,
-    });
-
-    if (error) throw error;
-
-    const id = data?.user?.id;
-    if (!id) {
-      throw new Error(`createUser returned no id for ${email}`);
-    }
-
-    cleanupUserIds.add(id);
-    return { id, email };
+  async function createTempUser() {
+    const user = await createFreshUser(serviceClient, fixtures.nextEmail(), cleanupUserIds);
+    return user;
   }
 
   /**
@@ -473,14 +463,14 @@ describeOrSkip('Suite F - Jobs Premium restore integration', () => {
   }
 
   beforeAll(async () => {
-    const { createClient } = await import('@supabase/supabase-js');
+    const { createClient } = await import('../../../testSupport/supabaseTestClient.js');
 
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
     });
 
     await ensureJobsPremiumRestoreMigrationsApplied();
-  });
+  }, 240_000);
 
   /** Attempt all recorded Suite F fixtures before reporting sanitized failures. */
   afterAll(async () => {
@@ -488,7 +478,7 @@ describeOrSkip('Suite F - Jobs Premium restore integration', () => {
       suiteLabel: 'Suite F',
       includeBilling: true,
     });
-  });
+  }, 600_000);
 
   test('F1: Premium restore migrations remove the stale overload and keep the RPC service-role only', async () => {
     expect(existsSync(join(MIGRATIONS_DIR, JOBS_PREMIUM_RESTORE_MIGRATION_FILE))).toBe(true);
