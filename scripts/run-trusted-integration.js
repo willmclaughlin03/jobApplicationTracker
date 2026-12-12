@@ -43,6 +43,7 @@ const NPM_INTEGRATION_ARGUMENTS = Object.freeze([
   'test:integration',
   '--',
   '--no-cache',
+  '--bail=1',
 ]);
 
 /**

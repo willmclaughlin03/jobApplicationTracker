@@ -16,6 +16,9 @@ import {
 } from '../../../shared/constants/storage.js';
 import { STORAGE_STATUSES } from '../../../shared/constants/billing.js';
 
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('overflow');
+
 const MIGRATIONS_DIR = join(process.cwd(), 'migrations');
 const JOBS_STORAGE_MIGRATION_FILE = '016_jobs_storage_state_boundary.sql';
 const JOBS_ATOMIC_CREATE_MIGRATION_FILE = '017_jobs_atomic_create_quota.sql';
@@ -237,25 +240,12 @@ describeOrSkip('Suite E - Jobs downgrade overflow locking integration', () => {
   /**
    * Create a temporary confirmed auth user for integration tests.
    *
-   * @param {string} prefix Email/local-part prefix.
+   * Uses the next deterministic run/suite/Auth slot before dispatch.
    * @returns {Promise<{id: string, email: string}>} Created user identity.
    */
-  async function createTempUser(prefix) {
-    const email = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`;
-    const { data, error } = await serviceClient.auth.admin.createUser({
-      email,
-      email_confirm: true,
-    });
-
-    if (error) throw error;
-
-    const id = data?.user?.id;
-    if (!id) {
-      throw new Error(`createUser returned no id for ${email}`);
-    }
-
-    cleanupUserIds.add(id);
-    return { id, email };
+  async function createTempUser() {
+    const user = await createFreshUser(serviceClient, fixtures.nextEmail(), cleanupUserIds);
+    return user;
   }
 
   /**
@@ -438,14 +428,14 @@ describeOrSkip('Suite E - Jobs downgrade overflow locking integration', () => {
   }
 
   beforeAll(async () => {
-    const { createClient } = await import('@supabase/supabase-js');
+    const { createClient } = await import('../../../testSupport/supabaseTestClient.js');
 
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
     });
 
     await ensureJobsOverflowLockingMigrationsApplied();
-  });
+  }, 240_000);
 
   /** Attempt all recorded Suite E fixtures before reporting sanitized failures. */
   afterAll(async () => {
@@ -453,7 +443,7 @@ describeOrSkip('Suite E - Jobs downgrade overflow locking integration', () => {
       suiteLabel: 'Suite E',
       includeBilling: true,
     });
-  });
+  }, 600_000);
 
   test('E1: overflow locking migration file exists', () => {
     expect(existsSync(join(MIGRATIONS_DIR, JOBS_OVERFLOW_LOCKING_MIGRATION_FILE))).toBe(true);

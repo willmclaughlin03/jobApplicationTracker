@@ -37,6 +37,12 @@
  * - GET skips CSRF but still rate limits
  */
 
+// Multi-request setup/tests need more than the individual 10s transport deadline.
+jest.setTimeout(60_000);
+
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('pipeline');
+
 const {
     SUPABASE_TEST_PROJECT_REF_ENV_NAME,
     TEST_CSRF_FALLBACK,
@@ -73,11 +79,6 @@ const TEST_PROJECT_REF = process.env[SUPABASE_TEST_PROJECT_REF_ENV_NAME];
 
 // Install test-only HMAC configuration before csrf.js validates at import time.
 process.env.CSRF_SECRET = resolveTestCsrfSecret(process.env, TEST_CSRF_FALLBACK);
-
-// These fixed fake values satisfy product-module import validation only. Live
-// Supabase setup below uses TEST_SUPABASE_* and never these application names.
-process.env.NEXT_PUBLIC_SUPABASE_URL = TEST_SUPABASE_BOOTSTRAP_URL;
-process.env.SUPABASE_SERVICE_ROLE_KEY = TEST_SUPABASE_BOOTSTRAP_SERVICE_ROLE_KEY;
 
 const SKIP_INTEGRATION =
     !process.env.UPSTASH_REDIS_REST_URL ||
@@ -142,11 +143,20 @@ describeIntegration('withRateLimit — full pipeline integration (real Upstash)'
     // Load fail-fast application modules only after Jest elects to run this
     // infrastructure-backed suite, so missing service env produces a skip.
     beforeAll(() => {
-        ({ createClient } = require('@supabase/supabase-js'));
-        ({ withRateLimit } = require('../withRateLimit.js'));
-        ({ generateCsrfToken } = require('../../lib/csrf.js'));
-        redis = require('../../lib/redis.js');
-        ({ temporarySessionSecrets } = require('../../lib/temporarySessionSecrets.js'));
+        ({ createClient } = require('../../../testSupport/supabaseTestClient.js'));
+        // Fixed fake aliases exist only during product-module import. Restore them
+        // before the test client validates its canonical credential boundary.
+        process.env.NEXT_PUBLIC_SUPABASE_URL = TEST_SUPABASE_BOOTSTRAP_URL;
+        process.env.SUPABASE_SERVICE_ROLE_KEY = TEST_SUPABASE_BOOTSTRAP_SERVICE_ROLE_KEY;
+        try {
+            ({ withRateLimit } = require('../withRateLimit.js'));
+            ({ generateCsrfToken } = require('../../lib/csrf.js'));
+            redis = require('../../lib/redis.js');
+            ({ temporarySessionSecrets } = require('../../lib/temporarySessionSecrets.js'));
+        } finally {
+            restoreEnvironmentVariable(process.env, 'NEXT_PUBLIC_SUPABASE_URL', originalSupabaseUrl);
+            restoreEnvironmentVariable(process.env, 'SUPABASE_SERVICE_ROLE_KEY', originalSupabaseServiceRoleKey);
+        }
     });
 
     beforeAll(async () => {
@@ -154,13 +164,7 @@ describeIntegration('withRateLimit — full pipeline integration (real Upstash)'
             TEST_URL,
             TEST_SERVICE_KEY
         );
-        const testEmail = `pipeline-test-${Date.now()}@integration-test.local`;
-        const { data, error } = await supabase.auth.admin.createUser({
-            email: testEmail,
-            email_confirm: true,
-        });
-        if (error) throw new Error(`Test user creation failed: ${error.message}`);
-        testUserId = data.user.id;
+        testUserId = (await createFreshUser(supabase, fixtures.nextEmail())).id;
         testRunSuffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     });
 

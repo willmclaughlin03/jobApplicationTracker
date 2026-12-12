@@ -16,6 +16,9 @@ import {
 } from '../../../shared/constants/storage.js';
 import { STORAGE_STATUSES } from '../../../shared/constants/billing.js';
 
+const { createFixtureScope, createFreshUser } = require('../../../testSupport/supabaseTestFixtures.js');
+const fixtures = createFixtureScope('reconcile');
+
 const MIGRATIONS_DIR = join(process.cwd(), 'migrations');
 const PREREQUISITE_MIGRATION_FILES = Object.freeze([
   '016_jobs_storage_state_boundary.sql',
@@ -306,21 +309,12 @@ describeOrSkip('Suite L - Premium restore migration reconciliation integration',
   /**
    * Create a disposable confirmed auth user for restore behavior checks.
    *
-   * @param {string} prefix Unique email prefix.
+   * Uses the next deterministic run/suite/Auth slot before dispatch.
    * @returns {Promise<{id: string, email: string}>} Created user identity.
    */
-  async function createTempUser(prefix) {
-    const email = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@example.com`;
-    const { data, error } = await serviceClient.auth.admin.createUser({
-      email,
-      email_confirm: true,
-    });
-
-    if (error) throw error;
-    if (!data?.user?.id) throw new Error(`createUser returned no id for ${email}`);
-
-    cleanupUserIds.add(data.user.id);
-    return { id: data.user.id, email };
+  async function createTempUser() {
+    const user = await createFreshUser(serviceClient, fixtures.nextEmail(), cleanupUserIds);
+    return user;
   }
 
   /**
@@ -407,13 +401,13 @@ describeOrSkip('Suite L - Premium restore migration reconciliation integration',
   }
 
   beforeAll(async () => {
-    const { createClient } = await import('@supabase/supabase-js');
+    const { createClient } = await import('../../../testSupport/supabaseTestClient.js');
     serviceClient = createClient(TEST_URL, TEST_SERVICE_KEY, {
       auth: { persistSession: false },
     });
 
     await ensurePrerequisiteMigrationsApplied();
-  });
+  }, 240_000);
 
   /** Attempt all recorded Suite L fixtures before reporting sanitized failures. */
   afterAll(async () => {
@@ -421,7 +415,7 @@ describeOrSkip('Suite L - Premium restore migration reconciliation integration',
       suiteLabel: 'Suite L',
       includeBilling: true,
     });
-  });
+  }, 600_000);
 
   test('L1: migration 028 upgrades a legacy-only restore signature atomically', async () => {
     expect(

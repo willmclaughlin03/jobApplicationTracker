@@ -245,6 +245,7 @@ describe('trusted integration runner', () => {
     const [command, args, options] = spawnProcess.mock.calls[0];
     expect(command).toBe(process.platform === 'win32' ? 'npm.cmd' : 'npm');
     expect(args).toEqual(NPM_INTEGRATION_ARGUMENTS);
+    expect(args).toEqual(['run', 'test:integration', '--', '--no-cache', '--bail=1']);
     expect(options).toMatchObject({
       shell: false,
       stdio: 'inherit',
