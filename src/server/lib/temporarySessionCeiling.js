@@ -307,6 +307,17 @@ export function createTemporarySessionCeiling(options = {}) {
       return unavailable(reason, startedAt);
     }
 
+    // Enforce the original budget after the await, before accepting any script
+    // decision. Observation delivery remains outside the enforcement deadline.
+    if (deadlineExpired(deadlineAt)) {
+      recordTelemetry(
+        telemetry,
+        TEMPORARY_SESSION_TELEMETRY_EVENTS.DEADLINE_EXCEEDED,
+        TEMPORARY_SESSION_FAILURE_REASONS.DEADLINE_EXCEEDED
+      );
+      return unavailable(TEMPORARY_SESSION_FAILURE_REASONS.DEADLINE_EXCEEDED, startedAt);
+    }
+
     if (result?.status === 'allowed') {
       recordTelemetry(telemetry, TEMPORARY_SESSION_TELEMETRY_EVENTS.SCRIPT_ALLOWED);
       invokeTelemetrySafely(

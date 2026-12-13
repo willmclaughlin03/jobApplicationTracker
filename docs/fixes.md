@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-13` - `Temporary session Redis enforcement` — Lost replies could replay charges, SDK coercion could turn strings into valid decisions and late results could reach the session handler. Isolate the temporary client, disable retries and automatic deserialization, require a definite NOSCRIPT error for fallback and enforce one deadline through the final decision.
+
 - `2026-12-12` - `Redis timeout test replaced the pinned approval clock`: Enabling fake timers replaced the suite's Date.now spy with the host date, causing policy_expired before dispatch once the fixture expired. Fix: initialize fake timers with the existing NOW fixture and verify no abort before 1,500 ms, abort at the deadline, a single fetch, and no remaining timer. The reported failure reproduces before correction; all 127 related tests, targeted ESLint and whitespace checks pass.
 
 - `2026-12-12` - `Recovery conflicts consumed cleanup and policy copies reset budgets`: A rejected stale recovery CAS permanently consumed the local claim, and revalidating a policy allocated fresh transport allowances. Fix: separate permanent work fences from recovery claims, release only a validated and timely non-writing rejection while poisoning the stale controller, and retain claims after successful or ambiguous outcomes. Key shared transport counters and closure by the approved journal scope and reject altered policy contents for that scope. Add regression coverage for recovery conflicts, ambiguous acknowledgements, shared counters/concurrency and independent runs. All 115 offline tests, targeted ESLint and whitespace checks pass; CodeRabbit CLI is unavailable.

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { errors } from '@upstash/redis';
 
 export const TEMPORARY_SESSION_REDIS_LIMIT = 400;
 export const TEMPORARY_SESSION_REDIS_WINDOW_SECONDS = 60;
@@ -138,7 +139,7 @@ function createScriptUnavailableError() {
 }
 
 /**
- * Determines whether an error begins with Redis's exact NOSCRIPT code.
+ * Determines whether an SDK command error begins with Redis's exact NOSCRIPT code.
  *
  * Why: only a definitely non-executed cached-script lookup is safe to repeat
  * with EVAL; the Upstash auto-pipeline transport adds one fixed wrapper to that
@@ -149,8 +150,9 @@ function createScriptUnavailableError() {
  * @returns {boolean} exact NOSCRIPT classification
  */
 export function isTemporarySessionNoscriptError(error) {
-  const message = typeof error?.message === 'string' ? error.message : '';
-  return /^(?:Command failed: )?NOSCRIPT(?: |$)/.test(message);
+  return error instanceof errors.UpstashError
+    && typeof error.message === 'string'
+    && /^(?:Command failed: )?NOSCRIPT(?: |$)/.test(error.message);
 }
 
 /**
@@ -169,25 +171,55 @@ function emitEvent(onEvent, event) {
 }
 
 /**
- * Waits for one Redis operation until the absolute limiter deadline.
+ * Starts one Redis command only while the original limiter budget is active.
+ * Racing the timer observes even a later rejection. Timing out does not cancel
+ * a command already dispatched to Redis or prove whether it consumed a slot.
  *
- * @param {Promise<unknown>} promise Redis operation
- * @param {number} deadlineAt absolute monotonic deadline
- * @param {Function} now monotonic clock
- * @param {Function} setTimer timer seam
- * @param {Function} clearTimer cleanup seam
+ * @param {Function} start lazy Redis command
+ * @param {string} event fixed command telemetry label
+ * @param {object} context shared deadline, monotonic clock, timers and event hook
  * @returns {Promise<unknown>} Redis result
  */
-function waitUntilDeadline(promise, deadlineAt, now, setTimer, clearTimer) {
-  const remaining = deadlineAt - now();
-  if (!Number.isFinite(remaining) || remaining <= 0) {
-    return Promise.reject(createScriptUnavailableError());
+async function waitUntilDeadline(start, event, context) {
+  const { deadlineAt, now, setTimer, clearTimer, onEvent } = context;
+  let timedOut = false;
+
+  /** Check the clock even if event-loop delay has prevented the timer from firing. */
+  function remainingTime() {
+    const remaining = deadlineAt - now();
+    if (timedOut || !Number.isFinite(remaining) || remaining <= 0) {
+      throw createScriptUnavailableError();
+    }
+    return remaining;
   }
-  let timeoutId;
-  const timeout = new Promise((_, reject) => {
-    timeoutId = setTimer(() => reject(createScriptUnavailableError()), remaining);
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimer(timeoutId));
+
+  /** Recheck at invocation because both queuing and instrumentation can consume time. */
+  function dispatch() {
+    remainingTime();
+    emitEvent(onEvent, event);
+    remainingTime();
+    return start();
+  }
+
+  const delay = remainingTime();
+  const timeout = Promise.withResolvers();
+  /** Close dispatch and settle the timer side of the race without retrying. */
+  function expire() {
+    timedOut = true;
+    timeout.reject(createScriptUnavailableError());
+  }
+  const timer = setTimer(expire, Math.ceil(delay));
+  let result;
+  try {
+    result = await Promise.race([timeout.promise, Promise.resolve().then(dispatch)]);
+  } catch (error) {
+    remainingTime();
+    throw error;
+  } finally {
+    clearTimer(timer);
+  }
+  remainingTime();
+  return result;
 }
 
 /**
@@ -243,34 +275,21 @@ export async function executeTemporarySessionRedisScript(redis, redisKey, option
     throw createScriptUnavailableError();
   }
 
+  const context = { deadlineAt, now, setTimer, clearTimer, onEvent };
   let rawResult;
   try {
-    emitEvent(onEvent, 'evalsha');
     rawResult = await waitUntilDeadline(
-      Promise.resolve().then(() => redis.evalsha(
-        TEMPORARY_SESSION_REDIS_SCRIPT_SHA,
-        [redisKey],
-        []
-      )),
-      deadlineAt,
-      now,
-      setTimer,
-      clearTimer
+      () => redis.evalsha(TEMPORARY_SESSION_REDIS_SCRIPT_SHA, [redisKey], []),
+      'evalsha',
+      context
     );
   } catch (error) {
     if (!isTemporarySessionNoscriptError(error)) throw createScriptUnavailableError();
-    emitEvent(onEvent, 'noscript_fallback');
     try {
       rawResult = await waitUntilDeadline(
-        Promise.resolve().then(() => redis.eval(
-          TEMPORARY_SESSION_REDIS_SCRIPT,
-          [redisKey],
-          []
-        )),
-        deadlineAt,
-        now,
-        setTimer,
-        clearTimer
+        () => redis.eval(TEMPORARY_SESSION_REDIS_SCRIPT, [redisKey], []),
+        'noscript_fallback',
+        context
       );
     } catch {
       throw createScriptUnavailableError();

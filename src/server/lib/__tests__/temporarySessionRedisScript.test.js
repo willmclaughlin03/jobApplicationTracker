@@ -1,4 +1,5 @@
 import RedisMock from 'ioredis-mock';
+import { errors } from '@upstash/redis';
 import {
   executeTemporarySessionRedisScript,
   isTemporarySessionNoscriptError,
@@ -191,8 +192,8 @@ describe('temporarySessionRedisScript', () => {
   });
 
   it.each([
-    new Error('NOSCRIPT No matching script.'),
-    new Error('Command failed: NOSCRIPT No matching script. Please use EVAL.'),
+    new errors.UpstashError('NOSCRIPT No matching script.'),
+    new errors.UpstashError('Command failed: NOSCRIPT No matching script. Please use EVAL.'),
   ])('falls back from EVALSHA to one EVAL for an exact NOSCRIPT response', async (error) => {
     const redis = {
       evalsha: jest.fn().mockRejectedValue(error),
@@ -210,6 +211,12 @@ describe('temporarySessionRedisScript', () => {
 
   it.each([
     new Error('ETIMEDOUT'),
+    new Error('NOSCRIPT'),
+    new Error('Command failed: NOSCRIPT missing'),
+    new DOMException('NOSCRIPT missing', 'AbortError'),
+    new errors.UpstashError('NOSCRIPTED'),
+    new errors.UpstashError('Command failed: NOSCRIPTED'),
+    new errors.UpstashError('ERR NOSCRIPT'),
     new Error('transport failed'),
     new Error('prefix NOSCRIPT No matching script.'),
     new Error('NOSCRIPTED'),
@@ -239,36 +246,137 @@ describe('temporarySessionRedisScript', () => {
     expect(redis.eval).not.toHaveBeenCalled();
   });
 
-  it('bounds a pending Redis operation by the absolute deadline', async () => {
+  /** A deadline can pass before scheduling or while awaiting the invocation microtask. */
+  it.each(['initial', 'queued'])('suppresses expired %s dispatch and releases timers', async (stage) => {
+    jest.useFakeTimers();
+    let clock = stage === 'initial' ? 3000 : 0;
+    const redis = { evalsha: jest.fn().mockResolvedValue([1, 0, 0]), eval: jest.fn() };
+    const result = executeTemporarySessionRedisScript(redis, 'synthetic-key', {
+      now: () => clock, deadlineAt: 3000,
+    });
+    expect(jest.getTimerCount()).toBe(stage === 'initial' ? 0 : 1);
+    clock = 3000;
+    await expect(result).rejects.toMatchObject({ name: 'TemporarySessionRedisUnavailableError' });
+    expect(redis.evalsha).not.toHaveBeenCalled();
+    expect(redis.eval).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /** Reaching the deadline in the reply or the fallback hook must prevent EVAL. */
+  it.each(['reply', 'hook'])('stops an expired NOSCRIPT fallback at the %s', async (stage) => {
     jest.useFakeTimers();
     let clock = 0;
     const redis = {
-      evalsha: jest.fn(() => new Promise(() => {})),
+      /** Deliver a definitive miss at the selected point in the monotonic window. */
+      async evalsha() {
+        if (stage === 'reply') clock = 3000;
+        throw new errors.UpstashError('NOSCRIPT missing');
+      },
+      eval: jest.fn().mockResolvedValue([1, 0, 0]),
+    };
+    /** Simulate time passing in the telemetry hook immediately before fallback dispatch. */
+    const onEvent = jest.fn((event) => {
+      if (event === 'noscript_fallback') clock = 3000;
+    });
+    await expect(executeTemporarySessionRedisScript(redis, 'synthetic-key', {
+      now: () => clock, deadlineAt: 3000, onEvent,
+    })).rejects.toMatchObject({ name: 'TemporarySessionRedisUnavailableError' });
+    expect(onEvent.mock.calls.length).toBe(stage === 'reply' ? 1 : 2);
+    expect(redis.eval).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /** Neither a delayed timer nor a script cache miss can create a second budget. */
+  it.each(['evalsha', 'eval'])('rejects a late %s success before its timer runs', async (method) => {
+    jest.useFakeTimers();
+    let clock = 0;
+    const late = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    /** Hold the selected Redis command until the test releases its late reply. */
+    function pending() {
+      started.resolve();
+      return late.promise;
+    }
+    const redis = {
+      /** Spend most of the original budget before a definitive cache miss. */
+      async evalsha() {
+        if (method === 'evalsha') return pending();
+        clock = 2900;
+        throw new errors.UpstashError('NOSCRIPT');
+      },
+      eval: pending,
+    };
+    const setTimer = jest.fn(setTimeout);
+    const result = executeTemporarySessionRedisScript(redis, 'synthetic-key', {
+      now: () => clock, deadlineAt: 3000, setTimeoutFunction: setTimer,
+    });
+    await started.promise;
+    clock = 3001;
+    late.resolve([1, 0, 0]);
+    await expect(result).rejects.toMatchObject({ name: 'TemporarySessionRedisUnavailableError' });
+    expect(setTimer.mock.calls.at(-1)[1]).toBe(method === 'eval' ? 100 : 3000);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  /** A fired deadline settles once and still observes a subsequent rejected command. */
+  it('bounds a pending Redis operation by the absolute deadline', async () => {
+    jest.useFakeTimers();
+    let clock = 0;
+    const late = Promise.withResolvers();
+    const clearTimer = jest.fn(clearTimeout);
+    const redis = {
+      evalsha: jest.fn().mockReturnValue(late.promise),
       eval: jest.fn(),
     };
     const result = executeTemporarySessionRedisScript(redis, 'synthetic-key', {
       now: () => clock,
       deadlineAt: 3_000,
+      clearTimeoutFunction: clearTimer,
     });
     const rejection = expect(result).rejects.toThrow(
       'temporary session Redis evaluation is unavailable'
     );
+    await Promise.resolve();
+    expect(redis.evalsha).toHaveBeenCalledTimes(1);
     clock = 3_000;
     await jest.advanceTimersByTimeAsync(3_000);
     await rejection;
+    late.reject(new errors.UpstashError('NOSCRIPT'));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(clearTimer).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
     expect(redis.eval).not.toHaveBeenCalled();
   });
 
+  /** Verify synchronous failure and ordinary success both release the active deadline. */
+  it.each([true, false])('cleans the timer when a command succeeds=%s', async (success) => {
+    jest.useFakeTimers();
+    const redis = {
+      /** Simulate either a synchronous client failure or a completed integer tuple. */
+      evalsha() {
+        if (!success) throw new Error('transport failed');
+        return [1, 0, 0];
+      },
+      eval: jest.fn(),
+    };
+    const result = executeTemporarySessionRedisScript(redis, 'synthetic-key', {
+      now: () => 0, deadlineAt: 3000,
+    });
+    if (success) await expect(result).resolves.toEqual({ status: 'allowed' });
+    else await expect(result).rejects.toMatchObject({ name: 'TemporarySessionRedisUnavailableError' });
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it('recognizes no aliases for the exact NOSCRIPT code', () => {
-    expect(isTemporarySessionNoscriptError(new Error('NOSCRIPT'))).toBe(true);
-    expect(isTemporarySessionNoscriptError(new Error('NOSCRIPT missing'))).toBe(true);
-    expect(isTemporarySessionNoscriptError(new Error('Command failed: NOSCRIPT'))).toBe(true);
+    expect(isTemporarySessionNoscriptError(new errors.UpstashError('NOSCRIPT'))).toBe(true);
+    expect(isTemporarySessionNoscriptError(new errors.UpstashError('NOSCRIPT missing'))).toBe(true);
+    expect(isTemporarySessionNoscriptError(new errors.UpstashError('Command failed: NOSCRIPT'))).toBe(true);
     expect(isTemporarySessionNoscriptError(
-      new Error('Command failed: NOSCRIPT missing')
+      new errors.UpstashError('Command failed: NOSCRIPT missing')
     )).toBe(true);
-    expect(isTemporarySessionNoscriptError(new Error(' noscript missing'))).toBe(false);
+    expect(isTemporarySessionNoscriptError(new errors.UpstashError(' noscript missing'))).toBe(false);
     expect(isTemporarySessionNoscriptError(
-      new Error('Command failed: NOSCRIPTED')
+      new errors.UpstashError('Command failed: NOSCRIPTED')
     )).toBe(false);
   });
 });

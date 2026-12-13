@@ -1,4 +1,5 @@
 import RedisMock from 'ioredis-mock';
+import { errors } from '@upstash/redis';
 import { createTemporarySessionCeiling } from '../temporarySessionCeiling.js';
 import {
   TEMPORARY_SESSION_REDIS_SCRIPT,
@@ -165,7 +166,7 @@ function createAtomicRedisHarness() {
     evalsha: jest.fn(async (sha, keys, args) => {
       expect(sha).toBe(TEMPORARY_SESSION_REDIS_SCRIPT_SHA);
       expectFixedInvocation(keys, args);
-      if (!scriptLoaded) throw new Error('NOSCRIPT No matching script.');
+      if (!scriptLoaded) throw new errors.UpstashError('NOSCRIPT No matching script.');
       return executeProductionScript(keys, args);
     }),
     eval: jest.fn(async (script, keys, args) => {
