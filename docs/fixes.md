@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-13` - `GATE-1 restart attribution` — Stale hashes blocked restart preparation after the shared session ceiling changed. Set `APP_BASE` to the reviewed commit `4a123bea` and refresh the normalized hashes for `temporarySessionCeiling.js`, `temporarySessionRedisScript.js` and `redis.js`.
+
 - `2026-12-13` - `Temporary session Redis enforcement` — Lost replies could replay charges, SDK coercion could turn strings into valid decisions and late results could reach the session handler. Isolate the temporary client, disable retries and automatic deserialization, require a definite NOSCRIPT error for fallback and enforce one deadline through the final decision.
 
 - `2026-12-12` - `Redis timeout test replaced the pinned approval clock`: Enabling fake timers replaced the suite's Date.now spy with the host date, causing policy_expired before dispatch once the fixture expired. Fix: initialize fake timers with the existing NOW fixture and verify no abort before 1,500 ms, abort at the deadline, a single fetch, and no remaining timer. The reported failure reproduces before correction; all 127 related tests, targeted ESLint and whitespace checks pass.

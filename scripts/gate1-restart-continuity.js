@@ -13,8 +13,8 @@ const { z } = require('zod');
 const { RestartError, failureCode, statsSchema, FAILURE_CODES } = require('./gate1-restart-transport.js');
 
 const ROOT = path.resolve(__dirname, '..');
-// Reviewed PID-only logger bindings; the hosted reference below is historical.
-const APP_BASE = '55dbccb2280e76c0df1352c6784e25740907d74e';
+// Reviewed shared session ceiling retry and deadline changes; the hosted reference below is historical.
+const APP_BASE = '4a123bead58c37bbab468fb92720a84901d8c041';
 const HOSTED_REFERENCE = Object.freeze({ deploymentId: 'dpl_AaGEjVjtrjaiLbHqAyCKYfdFraU6',
   gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e', nextBuildId: 'VjEJE3geVJngqDN7JymXV' });
 const LIMITS = Object.freeze({ decisions: 402, concurrency: 4, clockReads: 2,
@@ -27,13 +27,13 @@ const APP_FILES = Object.freeze(['temporarySessionCeiling', 'temporarySessionRed
 // Normalized source hashes make correspondence independent of Git history depth/CRLF.
 // Source changes require review and an explicit APP_BASE/hash update; never regenerate at runtime.
 const APP_HASHES = Object.freeze({
-  'src/server/lib/temporarySessionCeiling.js': '5bf68460a5948dfe7b650854ca22c5fcf151d65b49e4e076b9657b70b0124b46',
-  'src/server/lib/temporarySessionRedisScript.js': '0432f292da4425472c15f81b8849406a89f35fb097c98f7d99047b929dc70e34',
+  'src/server/lib/temporarySessionCeiling.js': '992405462d0d14efd29576675406173bca4e6e80e740f4554ded48bdebb8b6a5',
+  'src/server/lib/temporarySessionRedisScript.js': '97bbc6c974eff02c9254d915f0d935f2c2f0e22a7f0d1c67dec064f66ff73cc1',
   'src/server/lib/temporarySessionSecrets.js': '18febcbd87a99fe9a8b4f6fc468a62fe4327e0a9d3874c49c74cf872c12bdd89',
   'src/server/lib/temporarySessionSource.js': '6b48f9d33eb4489de6aeabe739f62e12ec98c38d2ace21d42a915664b4bcb264',
   'src/server/lib/temporarySessionIdentity.js': 'bc41b44c8f206ec6f34acd2b7044d0ae913bc4e5dcaefada83cab8ec86f31ec0',
   'src/server/lib/temporarySessionTelemetry.js': 'ca3b16153accd047f5b4bf97c6ac8791296c70f0c7d5cf85e8ff0ba93854b6be',
-  'src/server/lib/redis.js': '9218793a298873a6b75dc17926ca444793eccce4efee5a2c4769bcd304abd789',
+  'src/server/lib/redis.js': '5127f7d87ee7c301ff1892f0356943181b9bd92230e6eff9ecd4926d69fb95ec',
   'src/shared/logger.js': '9c639293c0214062a1c3289b9bb3dae7c7dbdf1e1cf5d578e000a41d7bd0ec55',
   'package.json': 'b8964e0aa37caae2feef32cf99a1773d615c652f4eb273df456eae227d04a16a',
   'package-lock.json': 'f6af332dffbbbcbd8aca4b816201fa5756e25d2e7249e1cd2c0cd9c3343b9f1a',

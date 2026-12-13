@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-13` - `Offline restart CLI coverage` — Verify that the default GATE-1 restart command rejects changes to each of the ten pinned files and identifies the file that failed validation.
+
 - `2026-12-13` - `Shared session allowance coverage` — Exercise the v1 route and future-v2 facade with independent clients, the pinned Redis SDK and production Lua over shared in-memory state. Verify 400 combined allows, rejection of request 401 in either order, contention for the final slot and recovery after expiry.
 
 - `2026-12-12` - `Deterministic Redis recovery timeout coverage`: Pin fake timers to the existing approval fixture time so the abort-ignoring transport test remains valid after the fixture's expiry date. Verify one fetch, abort at the 1,500 ms request deadline, and timer cleanup. All 127 tests across the recovery adapter and recovery suites, targeted ESLint and whitespace checks pass.
