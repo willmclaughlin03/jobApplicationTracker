@@ -35,10 +35,10 @@ function mockAttributionGit({ tracked = true, status = '', revision = ATTRIBUTIO
 describe('GATE-1 reviewed source attribution', () => {
   afterEach(() => { jest.restoreAllMocks(); });
 
-  it('attributes the reviewed logger-privacy baseline without claiming historical hosted correspondence', () => {
+  it('attributes the reviewed shared session ceiling baseline without claiming historical hosted correspondence', () => {
     const attribution = collectAttribution();
     expect(attribution).toMatchObject({
-      appBase: '55dbccb2280e76c0df1352c6784e25740907d74e',
+      appBase: '06e5cb78cb80bad40914d230154982f360f4e640',
       sdkVersion: '1.36.2', execution: 'native_source_modules',
       hostedReference: { gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e' },
       hostedCorrespondence: 'not_verified',
@@ -56,6 +56,7 @@ describe('GATE-1 reviewed source attribution', () => {
     const expected = expect.objectContaining({ code: 'attribution',
       diagnostic: { check: 'source_hash', file: name }, message: `attribution: source_hash (${name})` });
     expect(() => collectAttribution()).toThrow(expected);
+    await expect(runCli([], {})).rejects.toThrow(expected);
     await expect(runCli(LIVE_FLAGS, { GATE1_RESTART_LIVE_ALLOWED: '1' })).rejects.toThrow(expected);
     expect(spawn).not.toHaveBeenCalled();
   });

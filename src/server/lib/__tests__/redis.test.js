@@ -194,13 +194,8 @@ describe('redis.js', () => {
         expect(mockRedisConstructor).not.toHaveBeenCalled();
     });
 
-    /**
-     * Generic consumers retain the same immutable Vercel runtime credentials.
-     *
-     * Why: environment mutation must not split the generic limiter from the
-     * temporary-session ceiling during one deployment instance.
-     */
-    it('uses the memoized Vercel runtime pair for generic consumers', async () => {
+    /** Seeds one deployed pair, distinct from the standalone credentials in beforeEach. */
+    function installDeployedPair() {
         process.env.NODE_ENV = 'production';
         process.env.VERCEL = '1';
         process.env.TEMPORARY_SESSION_CEILING_SECRET_MODE = 'vercel';
@@ -214,6 +209,64 @@ describe('redis.js', () => {
             url: 'https://deployed-synthetic.upstash.io',
             token: 'deployed-token-one',
         });
+    }
+
+    /** Both startup orders must preserve the per-purpose transport policy on one pair. */
+    it.each(['generic', 'temporary'])('isolates deployed clients with %s first', async (first) => {
+        installDeployedPair();
+        const { getRedisClient, resetRedisClient } = require('../redis.js');
+        const { getTemporarySessionRuntimePair } = require('../temporarySessionSecrets.js');
+        const pair = await getTemporarySessionRuntimePair();
+        const initial = await getRedisClient(first === 'generic' ? undefined : pair);
+        const generic = await getRedisClient();
+        const temporary = await getRedisClient(pair);
+
+        expect(initial === (first === 'generic' ? generic : temporary)).toBe(true);
+        expect(generic === temporary).toBe(false);
+        expect(generic.config.retry).toBeUndefined();
+        expect(generic.config.automaticDeserialization).toBeUndefined();
+        expect(generic.config.responseEncoding).toBeUndefined();
+        expect(temporary.config.retry).toEqual({ retries: 0 });
+        expect(temporary.config.automaticDeserialization).toBe(false);
+        expect(temporary.config.responseEncoding).toBe(false);
+        expect(temporary.config.enableAutoPipelining).not.toBe(false);
+        const timeout = jest.spyOn(AbortSignal, 'timeout');
+        try {
+            for (const client of [generic, temporary]) {
+                expect(client.config.url === pair.redis.url && client.config.token === pair.redis.token).toBe(true);
+                expect(client.config.signal()).not.toBe(client.config.signal());
+            }
+            expect(timeout.mock.calls).toEqual([[1500], [1500], [1500], [1500]]);
+        } finally {
+            timeout.mockRestore();
+        }
+        expect(await getRedisClient(pair) === temporary).toBe(true);
+        expect(await getRedisClient() === generic).toBe(true);
+        expect(mockRedisConstructor).toHaveBeenCalledTimes(2);
+
+        // The generic hit made the temporary client oldest across both purposes.
+        const other = Object.freeze({ ...pair, cacheIdentity: Object.freeze({}) });
+        await getRedisClient(other);
+        expect(await getRedisClient() === generic).toBe(true);
+        const replaced = await getRedisClient(pair);
+        expect(replaced === temporary).toBe(false);
+        expect(replaced.config.retry).toEqual({ retries: 0 });
+        expect(mockRedisConstructor).toHaveBeenCalledTimes(4);
+
+        resetRedisClient();
+        expect(await getRedisClient(pair) === replaced).toBe(false);
+        expect(await getRedisClient() === generic).toBe(false);
+        expect(mockRedisConstructor).toHaveBeenCalledTimes(6);
+    });
+
+    /**
+     * Generic consumers retain the same immutable Vercel runtime credentials.
+     *
+     * Why: environment mutation must not split the generic limiter from the
+     * temporary-session ceiling during one deployment instance.
+     */
+    it('uses the memoized Vercel runtime pair for generic consumers', async () => {
+        installDeployedPair();
         const redis = require('../redis.js');
 
         await redis.getRedisClient();
