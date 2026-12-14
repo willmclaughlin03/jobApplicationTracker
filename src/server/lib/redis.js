@@ -12,7 +12,7 @@ const REDIS_CLIENT_CACHE_LIMIT = 2;
 const REDIS_TOKEN_MAX_LENGTH = 2_048;
 
 let redisClient = null;
-const redisClientsByIdentity = new Map();
+const redisClientCache = [];
 let initializationAttempted = false;
 let redisDownLogged = false;
 let lastCallSucceeded = null;
@@ -152,13 +152,41 @@ function readRuntimePairCredentials(runtimePair) {
 }
 
 /**
+ * Validate the temporary client's decoded batch before the SDK stringifies errors.
+ * A failed HTTP request can also throw UpstashError. Only a well-formed command
+ * reply may reach the automatic pipeline's NOSCRIPT wrapper.
+ *
+ * @param {object} request SDK pipeline request
+ * @param {Function} next SDK HTTP transport, invoked once
+ * @returns {Promise<Array>} aligned command replies for individual result validation
+ */
+async function verifyTemporarySessionPipeline(request, next) {
+  let replies;
+  try {
+    replies = await next(request);
+  } catch {
+    throw new Error('temporary session Redis transport is unavailable');
+  }
+  if (!Array.isArray(replies) || replies.length !== request.body.length) {
+    throw new Error('temporary session Redis pipeline is invalid');
+  }
+  for (const { error, result } of replies) {
+    if (error !== undefined && (typeof error !== 'string' || !error || result !== undefined)) {
+      throw new Error('temporary session Redis command reply is invalid');
+    }
+  }
+  return replies;
+}
+
+/**
  * Constructs one Upstash client from a validated credential snapshot.
  *
  * @param {object} credentials URL/token pair
  * @param {boolean} requireUpstash whether deployed origin rules apply
+ * @param {boolean} temporary whether this client consumes temporary session allowance
  * @returns {Redis|null} configured client
  */
-function createRedisClient(credentials, requireUpstash) {
+function createRedisClient(credentials, requireUpstash, temporary) {
   const urlValidation = validateRedisUrl(credentials?.url, requireUpstash);
   if (!urlValidation.valid) {
     logger.error({ validationError: urlValidation.error }, 'Invalid Redis URL configuration');
@@ -184,11 +212,15 @@ function createRedisClient(credentials, requireUpstash) {
     return null;
   }
   try {
-    return new Redis({
+    const client = new Redis({
       url: credentials.url,
       token,
       signal: createRedisRequestSignal,
+      // The pinned SDK still retries once with retry:false. Preserve Lua integer types.
+      ...(temporary && { retry: { retries: 0 }, automaticDeserialization: false }),
     });
+    if (temporary && client.enableAutoPipelining) client.use(verifyTemporarySessionPipeline);
+    return client;
   } catch {
     logger.error(
       { reason: 'client_initialization_failed' },
@@ -199,37 +231,37 @@ function createRedisClient(credentials, requireUpstash) {
 }
 
 /**
- * Gets or creates a Redis client retained by credential identity.
+ * Gets or creates a Redis client retained by credential identity and purpose.
  *
  * Purpose: a caller may pin client construction to the exact runtime pair used
  * for HMAC identity. Generic consumers acquire the same pair in deployed mode.
- * A bounded LRU cache prevents alternating credential paths from reconstructing
- * clients while retaining a fixed memory bound for explicit caller identities.
+ * Both purposes share one two-entry LRU. Compare immutable identities by
+ * reference without serializing credentials or retaining a second index.
  *
  * @param {Readonly<object>|undefined} runtimePair optional validated runtime pair
  * @returns {Promise<Redis|null>} Redis client or null when unavailable
  */
 export async function getRedisClient(runtimePair) {
   initializationAttempted = true;
-  const resolved = runtimePair === undefined
-    ? await resolveGenericCredentials()
-    : readRuntimePairCredentials(runtimePair);
+  const temporary = runtimePair !== undefined;
+  const resolved = temporary
+    ? readRuntimePairCredentials(runtimePair)
+    : await resolveGenericCredentials();
   if (!resolved) return null;
-  const cachedClient = redisClientsByIdentity.get(resolved.identity);
-  if (cachedClient) {
-    redisClientsByIdentity.delete(resolved.identity);
-    redisClientsByIdentity.set(resolved.identity, cachedClient);
-    redisClient = cachedClient;
-    return cachedClient;
+  const index = redisClientCache.findIndex(
+    (entry) => entry.identity === resolved.identity && entry.temporary === temporary
+  );
+  if (index !== -1) {
+    const [entry] = redisClientCache.splice(index, 1);
+    redisClientCache.push(entry);
+    redisClient = entry.client;
+    return redisClient;
   }
 
-  const nextClient = createRedisClient(resolved.credentials, resolved.requireUpstash);
+  const nextClient = createRedisClient(resolved.credentials, resolved.requireUpstash, temporary);
   if (!nextClient) return null;
-  redisClientsByIdentity.set(resolved.identity, nextClient);
-  if (redisClientsByIdentity.size > REDIS_CLIENT_CACHE_LIMIT) {
-    const oldestIdentity = redisClientsByIdentity.keys().next().value;
-    redisClientsByIdentity.delete(oldestIdentity);
-  }
+  redisClientCache.push({ identity: resolved.identity, temporary, client: nextClient });
+  if (redisClientCache.length > REDIS_CLIENT_CACHE_LIMIT) redisClientCache.shift();
   redisClient = nextClient;
   logger.debug('Upstash Redis client initialized');
   return redisClient;
@@ -283,7 +315,7 @@ export function getRedisStatus() {
  */
 export function resetRedisClient() {
   redisClient = null;
-  redisClientsByIdentity.clear();
+  redisClientCache.length = 0;
   initializationAttempted = false;
   redisDownLogged = false;
   lastCallSucceeded = null;

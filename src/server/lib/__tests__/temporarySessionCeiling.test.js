@@ -226,6 +226,30 @@ describe('temporarySessionCeiling facade', () => {
     expect(fixture.telemetry.finish).toHaveBeenCalledWith('allowed', undefined, 0);
   });
 
+  /** Enforcement must discard late decisions before diagnostics or route work can trust them. */
+  it.each(['allowed', 'rate_limited', 'rejected'])('classifies late script outcome %s as deadline exceeded', async (status) => {
+    let clock = 0;
+    const fixture = createFixture({
+      now: () => clock,
+      /** Finish at the absolute deadline without allowing any timeout callback to run. */
+      async executeScript() {
+        clock = TEMPORARY_SESSION_CEILING_DEADLINE_MS;
+        if (status === 'rejected') throw new Error('private failure');
+        return status === 'allowed' ? { status } : { status, retryAfterSeconds: 17 };
+      },
+    });
+    const observeSecrets = jest.fn();
+    await expect(fixture.ceiling.evaluate({}, { routeVersion: 'v1', observeSecrets })).resolves.toEqual({
+      allowed: false, statusCode: 503, reason: 'deadline_exceeded',
+    });
+    expect(fixture.telemetry.record).toHaveBeenLastCalledWith('deadlineExceeded', 'deadline_exceeded');
+    expect(fixture.telemetry.finish).toHaveBeenCalledTimes(1);
+    expect(fixture.telemetry.finish).toHaveBeenCalledWith('unavailable', 'deadline_exceeded', 3000);
+    expect(observeSecrets).toHaveBeenCalledWith(expect.objectContaining({
+      allowed: false, reason: 'deadline_exceeded', scriptAttempted: true,
+    }));
+  });
+
   it('returns the exact bounded 429 decision', async () => {
     const fixture = createFixture({
       executeScript: jest.fn(async () => ({ status: 'rate_limited', retryAfterSeconds: 17 })),
