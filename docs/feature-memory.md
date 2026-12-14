@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-13` - `Temporary Redis reply coverage` — Exercise the pinned SDK with raw JSON and verify that neither Boolean result paired with a `NOSCRIPT` error triggers a fallback. Check that generic clients retain the default encoding.
+
 - `2026-12-13` - `Offline restart CLI coverage` — Verify that the default GATE-1 restart command rejects changes to each of the ten pinned files and identifies the file that failed validation.
 
 - `2026-12-13` - `Shared session allowance coverage` — Exercise the v1 route and future-v2 facade with independent clients, the pinned Redis SDK and production Lua over shared in-memory state. Verify 400 combined allows, rejection of request 401 in either order, contention for the final slot and recovery after expiry.
