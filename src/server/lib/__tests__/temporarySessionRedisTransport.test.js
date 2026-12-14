@@ -21,11 +21,6 @@ const unavailable = {
 const missing = { error: 'NOSCRIPT No matching script. Please use EVAL.' };
 const allowed = { result: [1, 0, 0] };
 
-/** Encode synthetic Redis bulk strings as the default SDK transport expects. */
-function bulk(value) {
-  return Buffer.from(value).toString('base64');
-}
-
 /** Return one synthetic HTTP response per pipeline, including failed HTTP responses. */
 function reply(body, status = 200) {
   return new Response(JSON.stringify(body), { status });
@@ -36,7 +31,7 @@ function intercept(...responses) {
   const batches = [];
   /** Record only serialized verbs and reject any unexpected transport shape. */
   global.fetch = async (url, init) => {
-    if (!url.endsWith('/pipeline') || init.headers['Upstash-Encoding'] !== 'base64') {
+    if (!url.endsWith('/pipeline') || new Headers(init.headers).has('Upstash-Encoding')) {
       throw new Error('unexpected transport');
     }
     const commands = JSON.parse(init.body);
@@ -85,7 +80,7 @@ describe('temporary session Redis transport', () => {
     }
   });
 
-  /** Valid Lua results remain integer tuples after SDK decoding. */
+  /** Valid Lua results remain integer tuples through the SDK. */
   it.each([
     [[1, 0, 0], { status: 'allowed' }],
     [[1, 1, 1], { status: 'rate_limited', retryAfterSeconds: 1 }],
@@ -97,12 +92,12 @@ describe('temporary session Redis transport', () => {
     expect(batches).toEqual([['evalsha']]);
   });
 
-  /** Decoded strings, malformed structures and invalid numeric bounds are uncertain. */
+  /** Strings, malformed structures and invalid numeric bounds are uncertain. */
   it.each([
-    ['numeric strings', ['1', '0', '0'].map(bulk)],
-    ['mixed types', [1, bulk('0'), 0]],
-    ['string retry', [1, 1, bulk('12')]],
-    ['encoded tuple', bulk('[1,0,0]')],
+    ['numeric strings', ['1', '0', '0']],
+    ['mixed types', [1, '0', 0]],
+    ['string retry', [1, 1, '12']],
+    ['stringified tuple', '[1,0,0]'],
     ['short', [1, 0]],
     ['long', [1, 0, 0, 0]],
     ['version', [2, 0, 0]],
@@ -120,7 +115,7 @@ describe('temporary session Redis transport', () => {
 
   /** Verify each automatic pipeline slot is independently validated, including fallback. */
   it('isolates valid, malformed and missing-script replies in a shared pipeline', async () => {
-    const batches = intercept(reply([allowed, { result: [bulk('1'), 0, 0] }, missing]),
+    const batches = intercept(reply([allowed, { result: ['1', 0, 0] }, missing]),
       reply([{ result: [1, 1, 9] }]));
     const outcomes = await Promise.allSettled([execute(client), execute(client), execute(client)]);
     expect(batches).toEqual([['evalsha', 'evalsha', 'evalsha'], ['eval']]);
@@ -141,6 +136,8 @@ describe('temporary session Redis transport', () => {
     ['inexact code', reply([{ error: 'NOSCRIPTED' }])],
     ['stringified array error', reply([{ error: ['NOSCRIPT'] }])],
     ['conflicting result and error', reply([{ ...allowed, ...missing }])],
+    ['conflicting true result and error', reply([{ result: true, ...missing }])],
+    ['conflicting false result and error', reply([{ result: false, ...missing }])],
     ['missing command', reply([])],
   ])('fails closed on %s', async (_label, response) => {
     const batches = intercept(response);

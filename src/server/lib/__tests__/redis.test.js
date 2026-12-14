@@ -225,8 +225,10 @@ describe('redis.js', () => {
         expect(generic === temporary).toBe(false);
         expect(generic.config.retry).toBeUndefined();
         expect(generic.config.automaticDeserialization).toBeUndefined();
+        expect(generic.config.responseEncoding).toBeUndefined();
         expect(temporary.config.retry).toEqual({ retries: 0 });
         expect(temporary.config.automaticDeserialization).toBe(false);
+        expect(temporary.config.responseEncoding).toBe(false);
         expect(temporary.config.enableAutoPipelining).not.toBe(false);
         const timeout = jest.spyOn(AbortSignal, 'timeout');
         try {

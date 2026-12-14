@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-13` - `Conflicting Redis replies` — The SDK dropped Boolean results before validation, so a conflicting `NOSCRIPT` error could trigger another allowance charge. Disable response encoding for temporary clients and pin the reviewed Redis source at `06e5cb78` in the restart harness.
+
 - `2026-12-13` - `GATE-1 restart attribution` — Stale hashes blocked restart preparation after the shared session ceiling changed. Set `APP_BASE` to the reviewed commit `4a123bea` and refresh the normalized hashes for `temporarySessionCeiling.js`, `temporarySessionRedisScript.js` and `redis.js`.
 
 - `2026-12-13` - `Temporary session Redis enforcement` — Lost replies could replay charges, SDK coercion could turn strings into valid decisions and late results could reach the session handler. Isolate the temporary client, disable retries and automatic deserialization, require a definite NOSCRIPT error for fallback and enforce one deadline through the final decision.
