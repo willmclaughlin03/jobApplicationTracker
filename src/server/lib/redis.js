@@ -152,7 +152,7 @@ function readRuntimePairCredentials(runtimePair) {
 }
 
 /**
- * Validate the temporary client's decoded batch before the SDK stringifies errors.
+ * Validate the temporary client's JSON batch before the SDK stringifies errors.
  * A failed HTTP request can also throw UpstashError. Only a well-formed command
  * reply may reach the automatic pipeline's NOSCRIPT wrapper.
  *
@@ -216,8 +216,9 @@ function createRedisClient(credentials, requireUpstash, temporary) {
       url: credentials.url,
       token,
       signal: createRedisRequestSignal,
-      // The pinned SDK still retries once with retry:false. Preserve Lua integer types.
-      ...(temporary && { retry: { retries: 0 }, automaticDeserialization: false }),
+      // The pinned SDK retries once with retry:false. Its base64 decoder also
+      // drops Boolean results, masking conflicts with NOSCRIPT before validation.
+      ...(temporary && { retry: { retries: 0 }, automaticDeserialization: false, responseEncoding: false }),
     });
     if (temporary && client.enableAutoPipelining) client.use(verifyTemporarySessionPipeline);
     return client;
