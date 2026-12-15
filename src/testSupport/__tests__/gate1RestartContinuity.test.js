@@ -38,7 +38,7 @@ describe('GATE-1 reviewed source attribution', () => {
   it('attributes the reviewed shared session ceiling baseline without claiming historical hosted correspondence', () => {
     const attribution = collectAttribution();
     expect(attribution).toMatchObject({
-      appBase: '0333a9a5bfcb8f1beb0cbade9c7be73268204f54',
+      appBase: '25424c0182e15d6fdaf30c2c2924ace3091e5616',
       sdkVersion: '1.36.2', execution: 'native_source_modules',
       hostedReference: { gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e' },
       hostedCorrespondence: 'not_verified',

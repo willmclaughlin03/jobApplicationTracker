@@ -14,7 +14,7 @@ const { RestartError, failureCode, statsSchema, FAILURE_CODES } = require('./gat
 
 const ROOT = path.resolve(__dirname, '..');
 // Reviewed one-shot Redis transport for the temporary session ceiling; the hosted reference below is historical.
-const APP_BASE = '0333a9a5bfcb8f1beb0cbade9c7be73268204f54';
+const APP_BASE = '25424c0182e15d6fdaf30c2c2924ace3091e5616';
 const HOSTED_REFERENCE = Object.freeze({ deploymentId: 'dpl_AaGEjVjtrjaiLbHqAyCKYfdFraU6',
   gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e', nextBuildId: 'VjEJE3geVJngqDN7JymXV' });
 const LIMITS = Object.freeze({ decisions: 402, concurrency: 4, clockReads: 2,
@@ -33,7 +33,7 @@ const APP_HASHES = Object.freeze({
   'src/server/lib/temporarySessionSource.js': '6b48f9d33eb4489de6aeabe739f62e12ec98c38d2ace21d42a915664b4bcb264',
   'src/server/lib/temporarySessionIdentity.js': 'bc41b44c8f206ec6f34acd2b7044d0ae913bc4e5dcaefada83cab8ec86f31ec0',
   'src/server/lib/temporarySessionTelemetry.js': 'ca3b16153accd047f5b4bf97c6ac8791296c70f0c7d5cf85e8ff0ba93854b6be',
-  'src/server/lib/redis.js': '9f3e63c42c7ee1ce9413f344fc1312155df7be10aeb729cb021257246c5dd0f6',
+  'src/server/lib/redis.js': 'e06ff0ca0dbb30478a1c780f93cbf6206b001094ab0d1f927013e0f210df9a4c',
   'src/shared/logger.js': '9c639293c0214062a1c3289b9bb3dae7c7dbdf1e1cf5d578e000a41d7bd0ec55',
   'package.json': 'b8964e0aa37caae2feef32cf99a1773d615c652f4eb273df456eae227d04a16a',
   'package-lock.json': 'f6af332dffbbbcbd8aca4b816201fa5756e25d2e7249e1cd2c0cd9c3343b9f1a',
