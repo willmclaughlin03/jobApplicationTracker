@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-14` - `Restart request validation` — The guard stripped a leading BOM during inspection but forwarded the original bytes. Keep the BOM visible so JSON parsing rejects it before dispatch. Report a request abort after dispatch as `transport_uncertain` while preserving pre-send cancellation and explicit stop reasons.
+
 - `2026-12-14` - `Temporary session Redis failures` — The generic error hid why a pipeline failed. Distinguish HTTP refusals, redirects, aborts, invalid JSON, length mismatches and malformed replies without logging response text or changing caller errors. Pin the restart checks to `25424c01` and its Redis source hash.
 
 - `2026-12-14` - `GATE-1 restart attribution` — A stale Redis hash blocked 15 tests after the transport change. Pin the reviewed commit `0333a9a5` and its normalized `redis.js` hash, and decode the streamed body in the offline fetch mock.

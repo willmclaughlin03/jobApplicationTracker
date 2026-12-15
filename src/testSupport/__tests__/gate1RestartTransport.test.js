@@ -237,6 +237,22 @@ describe('GATE-1 retry observer with real Upstash SDK', () => {
     expect(guard.snapshot()).toMatchObject({ forwarded: 1, active: 0, failure: 'transport_contract' });
   });
 
+  /** Validate the same JSON bytes that would be forwarded for both SDK body formats. */
+  it.each(['string', 'stream'])('accepts plain %s JSON but blocks a leading BOM', async (kind) => {
+    const init = options();
+    /** Return a fresh reply even if a malformed second request slips through. */
+    const backend = jest.fn(async () => response([{ result: [1, 0, 0] }]));
+    const { guard } = fixture(backend);
+    /** Wrap each input in a fresh one-shot stream for the streamed variant. */
+    function body(json) { return kind === 'stream' ? new Blob([json]).stream() : json; }
+    await expect(guard.fetch(ORIGIN + '/pipeline', { ...init, body: body(init.body) }))
+      .resolves.toHaveProperty('status', 200);
+    await expect(guard.fetch(ORIGIN + '/pipeline', { ...init, body: body('\uFEFF' + init.body) }))
+      .rejects.toThrow('transport_contract');
+    expect(backend).toHaveBeenCalledTimes(1);
+    expect(guard.snapshot()).toMatchObject({ active: 0, forwarded: 1, commands: 1, failure: 'transport_contract' });
+  });
+
   /** A split upload at the cap is valid. A single extra byte must never reach Fetch. */
   it.each([65536, 65537])('checks the cumulative streamed request size at %i bytes', async (size) => {
     const init = options();
@@ -295,18 +311,28 @@ describe('GATE-1 retry observer with real Upstash SDK', () => {
     expect(guard.snapshot()).toMatchObject({ active: 0, forwarded: 0, failure: 'cancelled' });
   });
 
-  /** Stopping after headers must also unblock the response reader without another send. */
-  it('cancels a stalled response and releases its lock', async () => {
+  /** A missing reply after dispatch is uncertain unless the guard already latched a stop reason. */
+  it.each([
+    ['request abort', 'transport_uncertain'],
+    ['stop', 'cancelled'],
+    ['stop then request abort', 'deadline'],
+  ])('releases a stalled response on %s and preserves the first failure', async (scenario, code) => {
     const reading = Promise.withResolvers();
+    const controller = new AbortController();
     const cancel = jest.fn();
     const stream = new ReadableStream({ pull: reading.resolve, cancel }, { highWaterMark: 0 });
-    const { guard } = fixture(async () => new Response(stream));
-    const pending = guard.fetch(ORIGIN + '/pipeline', options());
+    const { guard, failure } = fixture(async () => new Response(stream));
+    const pending = guard.fetch(ORIGIN + '/pipeline', { ...options(), signal: controller.signal });
     await reading.promise;
-    guard.stop();
-    await expect(pending).rejects.toThrow('cancelled');
+    if (scenario === 'stop') guard.stop();
+    if (scenario === 'stop then request abort') guard.stop('deadline');
+    if (scenario !== 'stop') controller.abort();
+    await expect(pending).rejects.toThrow(code);
+    await expect(guard.fetch(ORIGIN + '/pipeline', options())).rejects.toThrow(code);
+    expect(failure).toHaveBeenCalledTimes(1);
+    expect(failure).toHaveBeenCalledWith(code);
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(stream.locked).toBe(false);
-    expect(guard.snapshot()).toMatchObject({ active: 0, forwarded: 1, failure: 'cancelled' });
+    expect(guard.snapshot()).toMatchObject({ active: 0, forwarded: 1, failure: code });
   });
 });

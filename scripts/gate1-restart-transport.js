@@ -109,7 +109,8 @@ function createTransportGuard({ fetchImpl, origin, redisKey, script, scriptSha,
 
   /** Validates commands in memory, allowing EVAL only after definite NOSCRIPT replies. */
   function inspect(url, bytes) {
-    const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    // Keep any leading BOM visible to JSON.parse since we forward the original bytes.
+    const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
     const commands = url.pathname === '/pipeline' ? parsed : [parsed];
     if (!Array.isArray(commands) || commands.length < 1 || commands.length > 4) {
       throw new RestartError('transport_contract');
@@ -155,12 +156,14 @@ function createTransportGuard({ fetchImpl, origin, redisKey, script, scriptSha,
     seen.add(options);
     let entered = false;
     let sent = false;
+    let requestSignal;
     try {
       const url = new URL(input);
-      if (options.method !== 'POST' || !options.signal || url.origin !== origin
+      requestSignal = options.signal;
+      if (options.method !== 'POST' || !requestSignal || url.origin !== origin
         || url.username || url.password || url.search || url.hash
         || !['/', '/pipeline'].includes(url.pathname)) throw new RestartError('transport_contract');
-      const activeSignal = AbortSignal.any([options.signal, controller.signal, ...(signal ? [signal] : [])]);
+      const activeSignal = AbortSignal.any([requestSignal, controller.signal, ...(signal ? [signal] : [])]);
       if (activeSignal.aborted || stats.active >= 4) throw new RestartError('cancelled');
       // Reserve capacity before the first async read and recheck the latch before sending.
       stats.active += 1;
@@ -202,8 +205,12 @@ function createTransportGuard({ fetchImpl, origin, redisKey, script, scriptSha,
       if (stats.failure) throw new RestartError(stats.failure);
       return new Response(bytes, { status: 200, headers: response.headers });
     } catch (error) {
-      stop(error instanceof RestartError ? error.code
-        : sent ? 'transport_uncertain' : 'transport_contract');
+      // Redis may have applied a dispatched command before the request timed out.
+      if (!stats.failure) {
+        if (sent && requestSignal.aborted) stop('transport_uncertain');
+        else if (error instanceof RestartError) stop(error.code);
+        else stop(sent ? 'transport_uncertain' : 'transport_contract');
+      }
       throw new RestartError(stats.failure);
     } finally {
       if (entered) stats.active -= 1;
