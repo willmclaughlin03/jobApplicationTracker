@@ -38,7 +38,7 @@ describe('GATE-1 reviewed source attribution', () => {
   it('attributes the reviewed shared session ceiling baseline without claiming historical hosted correspondence', () => {
     const attribution = collectAttribution();
     expect(attribution).toMatchObject({
-      appBase: '06e5cb78cb80bad40914d230154982f360f4e640',
+      appBase: '0333a9a5bfcb8f1beb0cbade9c7be73268204f54',
       sdkVersion: '1.36.2', execution: 'native_source_modules',
       hostedReference: { gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e' },
       hostedCorrespondence: 'not_verified',
@@ -387,7 +387,7 @@ describe('GATE-1 controlled restart supervisor', () => {
     }, '2001:db8::1234');
     // This native preload replaces fetch before any application import; it cannot send traffic.
     const preload = `globalThis.fetch = async function offlineFetch(_input, init) {
-      const commands = JSON.parse(init.body);
+      const commands = await new Response(init.body).json();
       return new Response(JSON.stringify(commands.map(command => ({result:
         command[0] === 'time' ? [1000, 0] : [1, 0, 0]}))), {status: 200});
     };`;
