@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-14` - `Temporary session Redis failures` — The generic error hid why a pipeline failed. Distinguish HTTP refusals, redirects, aborts, invalid JSON, length mismatches and malformed replies without logging response text or changing caller errors. Pin the restart checks to `25424c01` and its Redis source hash.
+
 - `2026-12-14` - `GATE-1 restart attribution` — A stale Redis hash blocked 15 tests after the transport change. Pin the reviewed commit `0333a9a5` and its normalized `redis.js` hash, and decode the streamed body in the offline fetch mock.
 
 - `2026-12-14` - `Temporary session Redis replay` — Node Fetch could resend a session pipeline after a redirect or HTTP 421. Reject redirects and send each pipeline as a single-use stream. Preserve bounded inspection and single-use forwarding in the restart guard.
