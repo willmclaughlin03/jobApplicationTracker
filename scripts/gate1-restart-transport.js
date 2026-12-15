@@ -4,6 +4,7 @@
  * repeated SDK request objects are blocked before they can reach the network again.
  */
 const { z } = require('zod');
+const { isUint8Array } = require('node:util/types');
 
 const FAILURE_CODES = Object.freeze(['configuration', 'attribution', 'protocol', 'budget',
   'retry_detected', 'transport_uncertain', 'transport_contract', 'response_size',
@@ -36,29 +37,42 @@ function failureCode(error) {
 }
 
 /**
- * Reads response.body up to maxBytes before SDK parsing; resolves to a Buffer.
- * Rejects missing bodies or oversized responses with fixed RestartError codes.
- * Consumes the stream, then cancels its reader and releases the lock in finally;
- * collected bytes remain in memory and are never persisted.
+ * Read a request or response stream once under its byte limit and combined
+ * cancellation signal. Copy chunks before validation so the inspected bytes
+ * cannot change before forwarding. Never wait on an untrusted cancel promise.
  */
-async function readBounded(response, maxBytes) {
-  if (!response.body) throw new RestartError('transport_contract');
-  const reader = response.body.getReader();
+async function readBounded(stream, maxBytes, overflow, signal) {
+  if (!(stream instanceof ReadableStream)) throw new RestartError('transport_contract');
+  const reader = stream.getReader();
   const chunks = [];
   let size = 0;
+  /** Unblock a pending read on worker shutdown or HTTP timeout. */
+  function cancel() { reader.cancel().catch(() => {}); }
+  signal.addEventListener('abort', cancel, { once: true });
   try {
+    if (signal.aborted) throw new RestartError('cancelled');
     for (;;) {
       const { done, value } = await reader.read();
+      if (signal.aborted) throw new RestartError('cancelled');
       if (done) break;
+      if (!isUint8Array(value) || !value.byteLength) throw new RestartError('transport_contract');
       size += value.byteLength;
-      if (size > maxBytes) throw new RestartError('response_size');
+      if (size > maxBytes) throw new RestartError(overflow);
       chunks.push(Buffer.from(value));
     }
     return Buffer.concat(chunks);
   } finally {
-    await reader.cancel().catch(() => {});
+    signal.removeEventListener('abort', cancel);
+    cancel();
     reader.releaseLock();
   }
+}
+
+/** Accept only SDK JSON strings and the temporary client's bounded byte stream. */
+async function readRequest(body, signal) {
+  if (typeof body !== 'string') return readBounded(body, 65536, 'transport_contract', signal);
+  if (Buffer.byteLength(body) > 65536) throw new RestartError('transport_contract');
+  return Buffer.from(body);
 }
 
 /**
@@ -94,15 +108,8 @@ function createTransportGuard({ fetchImpl, origin, redisKey, script, scriptSha,
   function snapshot() { return { ...stats }; }
 
   /** Validates commands in memory, allowing EVAL only after definite NOSCRIPT replies. */
-  function inspect(input, options) {
-    if (options.method !== 'POST' || typeof options.body !== 'string'
-      || Buffer.byteLength(options.body) > 65536 || !options.signal) {
-      throw new RestartError('transport_contract');
-    }
-    const url = new URL(input);
-    if (url.origin !== origin || url.search || url.hash
-      || !['/', '/pipeline'].includes(url.pathname)) throw new RestartError('transport_contract');
-    const parsed = JSON.parse(options.body);
+  function inspect(url, bytes) {
+    const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     const commands = url.pathname === '/pipeline' ? parsed : [parsed];
     if (!Array.isArray(commands) || commands.length < 1 || commands.length > 4) {
       throw new RestartError('transport_contract');
@@ -147,16 +154,34 @@ function createTransportGuard({ fetchImpl, origin, redisKey, script, scriptSha,
     }
     seen.add(options);
     let entered = false;
+    let sent = false;
     try {
-      const { kinds, pipeline } = inspect(input, options);
-      if (signal?.aborted || stats.active >= 4) throw new RestartError('cancelled');
+      const url = new URL(input);
+      if (options.method !== 'POST' || !options.signal || url.origin !== origin
+        || url.username || url.password || url.search || url.hash
+        || !['/', '/pipeline'].includes(url.pathname)) throw new RestartError('transport_contract');
+      const activeSignal = AbortSignal.any([options.signal, controller.signal, ...(signal ? [signal] : [])]);
+      if (activeSignal.aborted || stats.active >= 4) throw new RestartError('cancelled');
+      // Reserve capacity before the first async read and recheck the latch before sending.
       stats.active += 1;
       entered = true;
+      const request = await readRequest(options.body, activeSignal);
+      if (activeSignal.aborted || stats.failure) throw new RestartError('cancelled');
+      const { kinds, pipeline } = inspect(url, request);
       stats.forwarded += 1;
-      const response = await fetchImpl(input, { ...options, redirect: 'manual',
-        signal: AbortSignal.any([options.signal, controller.signal, ...(signal ? [signal] : [])]) });
-      if (response.status !== 200 || response.redirected) throw new RestartError('transport_contract');
-      const bytes = await readBounded(response, 32768);
+      sent = true;
+      // Forward only inspected bytes as a fresh one-shot body, including SDK TIME.
+      // Manual mode exposes redirects for rejection, and a stream prevents 421 replay.
+      const response = await fetchImpl(url.href, {
+        method: 'POST', headers: options.headers, cache: 'no-store', redirect: 'manual',
+        body: new Blob([request]).stream(), duplex: 'half', keepalive: false, signal: activeSignal,
+      });
+      if (response.status !== 200 || response.redirected) {
+        response.body?.cancel().catch(() => {});
+        throw new RestartError('transport_contract');
+      }
+      const bytes = await readBounded(response.body, 32768, 'response_size', activeSignal);
+      if (activeSignal.aborted) throw new RestartError('cancelled');
       const body = JSON.parse(bytes.toString('utf8'));
       const replies = pipeline ? body : [body];
       if (!Array.isArray(replies) || replies.length !== kinds.length) {
@@ -168,7 +193,7 @@ function createTransportGuard({ fetchImpl, origin, redisKey, script, scriptSha,
           throw new RestartError('transport_contract');
         }
         if (reply.error !== undefined) {
-          if (kinds[index] !== 'evalsha' || typeof reply.error !== 'string'
+          if (kinds[index] !== 'evalsha' || Object.hasOwn(reply, 'result') || typeof reply.error !== 'string'
             || !/^NOSCRIPT(?: |$)/.test(reply.error)) throw new RestartError('redis_error');
           fallbackCredits += 1;
           stats.noscript += 1;
@@ -178,7 +203,7 @@ function createTransportGuard({ fetchImpl, origin, redisKey, script, scriptSha,
       return new Response(bytes, { status: 200, headers: response.headers });
     } catch (error) {
       stop(error instanceof RestartError ? error.code
-        : entered ? 'transport_uncertain' : 'transport_contract');
+        : sent ? 'transport_uncertain' : 'transport_contract');
       throw new RestartError(stats.failure);
     } finally {
       if (entered) stats.active -= 1;
