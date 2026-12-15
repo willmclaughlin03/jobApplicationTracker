@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-14` - `Temporary session Redis replay` — Node Fetch could resend a session pipeline after a redirect or HTTP 421. Reject redirects and send each pipeline as a single-use stream. Preserve bounded inspection and single-use forwarding in the restart guard.
+
 - `2026-12-13` - `Conflicting Redis replies` — The SDK dropped Boolean results before validation, so a conflicting `NOSCRIPT` error could trigger another allowance charge. Disable response encoding for temporary clients and pin the reviewed Redis source at `06e5cb78` in the restart harness.
 
 - `2026-12-13` - `GATE-1 restart attribution` — Stale hashes blocked restart preparation after the shared session ceiling changed. Set `APP_BASE` to the reviewed commit `4a123bea` and refresh the normalized hashes for `temporarySessionCeiling.js`, `temporarySessionRedisScript.js` and `redis.js`.

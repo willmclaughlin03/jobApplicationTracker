@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-14` - `Native Redis transport coverage` — Count HTTP transmissions inside Node Fetch in ordinary CI. Exercise redirects, HTTP 421, lost replies and mixed session pipelines with an in-memory dispatcher.
+
 - `2026-12-13` - `Temporary Redis reply coverage` — Exercise the pinned SDK with raw JSON and verify that neither Boolean result paired with a `NOSCRIPT` error triggers a fallback. Check that generic clients retain the default encoding.
 
 - `2026-12-13` - `Offline restart CLI coverage` — Verify that the default GATE-1 restart command rejects changes to each of the ten pinned files and identifies the file that failed validation.
