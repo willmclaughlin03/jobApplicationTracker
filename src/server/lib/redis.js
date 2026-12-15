@@ -152,30 +152,59 @@ function readRuntimePairCredentials(runtimePair) {
 }
 
 /**
- * Validate the temporary client's JSON batch before the SDK stringifies errors.
- * A failed HTTP request can also throw UpstashError. Only a well-formed command
- * reply may reach the automatic pipeline's NOSCRIPT wrapper.
+ * Send the SDK's assembled pipeline once. Calling the SDK middleware's next()
+ * would serialize it back to a reusable string. Node Fetch can replay that
+ * string on HTTP 421 even with redirects disabled. A stream has no such source.
  *
- * @param {object} request SDK pipeline request
- * @param {Function} next SDK HTTP transport, invoked once
- * @returns {Promise<Array>} aligned command replies for individual result validation
+ * @param {Redis} client pinned SDK client owning auth, telemetry and sync state
+ * @param {string} endpoint fixed pipeline URL on the validated Redis origin
+ * @param {object} request SDK-serialized commands, in automatic pipeline order
+ * @returns {Promise<Array>} raw aligned replies for individual Lua validation
  */
-async function verifyTemporarySessionPipeline(request, next) {
-  let replies;
+async function sendTemporarySessionPipeline(client, endpoint, request) {
   try {
-    replies = await next(request);
+    const { path, body } = request;
+    if (!Array.isArray(path) || path.length !== 1 || path[0] !== 'pipeline'
+      || !Array.isArray(body) || !body.length || !body.every(Array.isArray)) {
+      throw new Error();
+    }
+    // Reuse the pinned SDK's prepared authorization, JSON and telemetry headers.
+    // Ignore any per-request overrides and restrict dispatch to the fixed endpoint.
+    const headers = client.client.headers;
+    if (!headers?.authorization) throw new Error();
+    const signal = createRedisRequestSignal();
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: { ...headers, 'upstash-sync-token': client.readYourWritesSyncToken },
+      cache: 'no-store',
+      redirect: 'error',
+      body: new Blob([JSON.stringify(body)]).stream(),
+      duplex: 'half',
+      keepalive: false,
+      signal,
+    });
+    if (response.status !== 200 || response.redirected) {
+      await response.body?.cancel();
+      throw new Error();
+    }
+    // Match the SDK's read-your-writes updates at headers and after JSON decoding.
+    const syncToken = response.headers.get('upstash-sync-token') ?? '';
+    client.readYourWritesSyncToken = syncToken;
+    const replies = await response.json();
+    signal.throwIfAborted();
+    if (!Array.isArray(replies) || replies.length !== body.length) throw new Error();
+    // Only unambiguous command errors may reach the SDK's NOSCRIPT wrapper.
+    for (const reply of replies) {
+      if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new Error();
+      const hasError = Object.hasOwn(reply, 'error');
+      if (hasError === Object.hasOwn(reply, 'result')
+        || (hasError && (typeof reply.error !== 'string' || !reply.error))) throw new Error();
+    }
+    client.readYourWritesSyncToken = syncToken;
+    return replies;
   } catch {
     throw new Error('temporary session Redis transport is unavailable');
   }
-  if (!Array.isArray(replies) || replies.length !== request.body.length) {
-    throw new Error('temporary session Redis pipeline is invalid');
-  }
-  for (const { error, result } of replies) {
-    if (error !== undefined && (typeof error !== 'string' || !error || result !== undefined)) {
-      throw new Error('temporary session Redis command reply is invalid');
-    }
-  }
-  return replies;
 }
 
 /**
@@ -218,9 +247,16 @@ function createRedisClient(credentials, requireUpstash, temporary) {
       signal: createRedisRequestSignal,
       // The pinned SDK retries once with retry:false. Its base64 decoder also
       // drops Boolean results, masking conflicts with NOSCRIPT before validation.
-      ...(temporary && { retry: { retries: 0 }, automaticDeserialization: false, responseEncoding: false }),
+      ...(temporary && { retry: { retries: 0 }, automaticDeserialization: false,
+        responseEncoding: false, enableAutoPipelining: true }),
     });
-    if (temporary && client.enableAutoPipelining) client.use(verifyTemporarySessionPipeline);
+    // Never fall through to direct, replayable HTTP on a non-pipelining SDK client.
+    if (temporary && client.enableAutoPipelining === false) throw new Error();
+    if (temporary && client.enableAutoPipelining) {
+      const endpoint = new URL('/pipeline', credentials.url).href;
+      /** Replace only HTTP dispatch, leaving command construction and demultiplexing to the SDK. */
+      client.use((request) => sendTemporarySessionPipeline(client, endpoint, request));
+    }
     return client;
   } catch {
     logger.error(
