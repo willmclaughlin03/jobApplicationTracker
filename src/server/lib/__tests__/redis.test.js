@@ -37,6 +37,8 @@ describe('redis.js', () => {
         mockRedisConstructor.mockImplementation(function MockRedis(config) {
             this.config = config;
             this.ping = jest.fn();
+            this.enableAutoPipelining = config.enableAutoPipelining ?? true;
+            this.use = jest.fn();
         });
     });
 
@@ -229,7 +231,9 @@ describe('redis.js', () => {
         expect(temporary.config.retry).toEqual({ retries: 0 });
         expect(temporary.config.automaticDeserialization).toBe(false);
         expect(temporary.config.responseEncoding).toBe(false);
-        expect(temporary.config.enableAutoPipelining).not.toBe(false);
+        expect(temporary.config.enableAutoPipelining).toBe(true);
+        expect(temporary.use).toHaveBeenCalledTimes(1);
+        expect(generic.use).not.toHaveBeenCalled();
         const timeout = jest.spyOn(AbortSignal, 'timeout');
         try {
             for (const client of [generic, temporary]) {
@@ -257,6 +261,39 @@ describe('redis.js', () => {
         expect(await getRedisClient(pair) === replaced).toBe(false);
         expect(await getRedisClient() === generic).toBe(false);
         expect(mockRedisConstructor).toHaveBeenCalledTimes(6);
+    });
+
+    /** Concurrent acquisition must install exactly one guarded client for the shared pair. */
+    it('keeps concurrent callers isolated by purpose on the same deployed identity', async () => {
+        installDeployedPair();
+        const { getRedisClient } = require('../redis.js');
+        const pair = await require('../temporarySessionSecrets.js').getTemporarySessionRuntimePair();
+        const [generic, temporary, again, repeated] = await Promise.all([
+            getRedisClient(), getRedisClient(pair), getRedisClient(), getRedisClient(pair),
+        ]);
+        expect(generic === again && temporary === repeated && generic !== temporary).toBe(true);
+        expect(mockRedisConstructor).toHaveBeenCalledTimes(2);
+        expect(generic.use).not.toHaveBeenCalled();
+        expect(temporary.use).toHaveBeenCalledTimes(1);
+    });
+
+    /** Never cache a partially initialized client or expose its constructor failure. */
+    it.each(['constructor', 'pipeline', 'middleware'])('fails closed on temporary %s failure', async (stage) => {
+        installDeployedPair();
+        const { getRedisClient } = require('../redis.js');
+        const pair = await require('../temporarySessionSecrets.js').getTemporarySessionRuntimePair();
+        /** Simulate a sensitive SDK error during construction or middleware installation. */
+        function fail() { throw new Error('private sentinel'); }
+        mockRedisConstructor.mockImplementationOnce(stage === 'constructor' ? fail
+            : () => ({ enableAutoPipelining: stage !== 'pipeline', use: fail }));
+        expect(await getRedisClient(pair)).toBeNull();
+        expect(mockLogger.error.mock.calls).toEqual([[
+            { reason: 'client_initialization_failed' }, 'Failed to initialize Redis client',
+        ]]);
+        const recovered = await getRedisClient(pair);
+        expect(recovered.use).toHaveBeenCalledTimes(1);
+        expect(await getRedisClient(pair) === recovered).toBe(true);
+        expect(mockRedisConstructor).toHaveBeenCalledTimes(2);
     });
 
     /**

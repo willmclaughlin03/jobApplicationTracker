@@ -104,10 +104,19 @@ function interceptRedis(expireDeadline) {
 
   /** Rendezvous at fetch for the final race so both clients are in flight before either charges. */
   global.fetch = async (url, init) => {
-    const commands = JSON.parse(init.body);
-    if (url !== origin + '/pipeline' || init.method !== 'POST' || !Array.isArray(commands) || !commands.length) {
+    if (url !== origin + '/pipeline' || init.method !== 'POST' || !(init.body instanceof ReadableStream)
+      || init.redirect !== 'manual' || init.duplex !== 'half') {
       stats.invalid++;
       throw new Error('unexpected transport');
+    }
+    const commands = await new Response(init.body).json();
+    if (!Array.isArray(commands) || !commands.length) {
+      stats.invalid++;
+      throw new Error('unexpected transport');
+    }
+    if (typeof fault === 'number') {
+      stats.refused = (stats.refused ?? 0) + 1;
+      return new Response(JSON.stringify([{ error: 'NOSCRIPT synthetic refusal' }]), { status: fault });
     }
     if (barrier) {
       arrivals++;
@@ -295,6 +304,17 @@ describe('shared v1 and future-v2 temporary session allowance', () => {
     expect((await transport.snapshot()).fields.c0).toBe('400');
     expect(transport.stats).toEqual({ evalsha: 401, eval: 1, invalid: 0 });
   }, 30000);
+
+  /** Transport refusals never enter the cookie, Supabase or generic AUTH paths. */
+  it.each([307, 308, 421, 503])('returns a private 503 on Redis HTTP %i', async (status) => {
+    transport.failWith(status);
+    expect(await throughRoute(v1, source)).toEqual({ status: 503, retry: undefined });
+    expect(transport.stats).toEqual({ refused: 1, evalsha: 0, eval: 0, invalid: 0 });
+    expect(mockLog.warn).toHaveBeenCalledWith(
+      { reason: status < 400 ? 'redirect' : 'http_refused', status }, 'Temporary session Redis transport failed'
+    );
+    expect(JSON.stringify(mockLog.error.mock.calls).includes('NOSCRIPT')).toBe(false);
+  });
 
   /** Even a committed charge with an uncertain reply must not advance to the handler. */
   it.each(['lost lookup', 'lost fallback', 'encoded result', 'late success'])(
