@@ -105,7 +105,7 @@ function interceptRedis(expireDeadline) {
   /** Rendezvous at fetch for the final race so both clients are in flight before either charges. */
   global.fetch = async (url, init) => {
     if (url !== origin + '/pipeline' || init.method !== 'POST' || !(init.body instanceof ReadableStream)
-      || init.redirect !== 'error' || init.duplex !== 'half') {
+      || init.redirect !== 'manual' || init.duplex !== 'half') {
       stats.invalid++;
       throw new Error('unexpected transport');
     }
@@ -310,6 +310,9 @@ describe('shared v1 and future-v2 temporary session allowance', () => {
     transport.failWith(status);
     expect(await throughRoute(v1, source)).toEqual({ status: 503, retry: undefined });
     expect(transport.stats).toEqual({ refused: 1, evalsha: 0, eval: 0, invalid: 0 });
+    expect(mockLog.warn).toHaveBeenCalledWith(
+      { reason: status < 400 ? 'redirect' : 'http_refused', status }, 'Temporary session Redis transport failed'
+    );
     expect(JSON.stringify(mockLog.error.mock.calls).includes('NOSCRIPT')).toBe(false);
   });
 

@@ -4,6 +4,7 @@
  */
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { errors } from '@upstash/redis';
+import { logger } from '../../../shared/logger.js';
 import { getRedisClient, resetRedisClient } from '../redis.js';
 import {
   executeTemporarySessionRedisScript,
@@ -41,7 +42,7 @@ function intercept(...responses) {
     if (url !== pair.redis.url + '/pipeline' || init.method !== 'POST'
       || headers.has('Upstash-Encoding') || headers.get('content-type') !== 'application/json'
       || headers.get('authorization') !== 'Bearer ' + pair.redis.token
-      || init.cache !== 'no-store' || init.redirect !== 'error' || init.keepalive !== false
+      || init.cache !== 'no-store' || init.redirect !== 'manual' || init.keepalive !== false
       || init.duplex !== 'half' || !(init.body instanceof ReadableStream)) {
       throw new Error('unexpected transport');
     }
@@ -57,6 +58,11 @@ function intercept(...responses) {
 /** Exercise the application command path with a fixed non-expiring synthetic clock. */
 function execute(client, options = {}, key = 'synthetic-key') {
   return executeTemporarySessionRedisScript(client, key, { now: () => 0, deadlineAt: 3000, ...options });
+}
+
+/** Check every warning argument so provider text and extra calls cannot slip through. */
+function expectTransportWarning(fields) {
+  expect(logger.warn.mock.calls).toStrictEqual([[fields, 'Temporary session Redis transport failed']]);
 }
 
 /**
@@ -138,6 +144,7 @@ describe('temporary session Redis transport', () => {
 
   /** Isolate the client cache and prevent accidental network access during construction. */
   beforeEach(async () => {
+    logger.warn.mockClear();
     global.fetch = jest.fn().mockRejectedValue(new Error('unexpected fetch'));
     client = await getRedisClient(pair);
   });
@@ -151,22 +158,24 @@ describe('temporary session Redis transport', () => {
 
   /** Every uncertain native response is terminal, including on the permitted fallback. */
   it.each([
-    ...[201, 206, 301, 302, 303, 307, 308, 421, 503].map((status) => ['lookup', 'HTTP ' + status, { status }]),
+    ...[201, 206, 421, 503].map((status) => ['lookup', 'HTTP ' + status, { status }, 'http_refused']),
+    ...[301, 302, 303, 307, 308].map((status) => ['lookup', 'HTTP ' + status, { status }, 'redirect']),
     ...[307, 308, 421].flatMap((status) => [
-      ['fallback', 'HTTP ' + status, { status }],
-      ['concurrent', 'HTTP ' + status, { status }],
+      ['fallback', 'HTTP ' + status, { status }, status === 421 ? 'http_refused' : 'redirect'],
+      ['concurrent', 'HTTP ' + status, { status }, status === 421 ? 'http_refused' : 'redirect'],
     ]),
-    ['lookup', 'cross-origin redirect', { status: 307, cross: true }],
-    ['lookup', 'lost reply', { loss: true }],
-    ['fallback', 'lost reply', { loss: true }],
-    ['concurrent', 'lost reply', { loss: true }],
-    ['lookup', 'broken response body', { brokenBody: true }],
-    ['lookup', 'invalid JSON', { invalidJson: true }],
-    ['lookup', 'conflicting fields', { replies: [{ ...missing, result: false }] }],
-    ['fallback', 'second NOSCRIPT', { replies: [missing] }],
-    ['concurrent', 'truncated pipeline', { replies: [missing] }],
-    ['concurrent', 'oversized pipeline', { replies: [allowed, missing, allowed] }],
-  ])('stops native %s on %s', async (stage, _case, step) => {
+    ['lookup', 'cross-origin redirect', { status: 307, cross: true }, 'redirect'],
+    ['lookup', 'lost reply', { loss: true }, 'transport_error'],
+    ['fallback', 'lost reply', { loss: true }, 'transport_error'],
+    ['concurrent', 'lost reply', { loss: true }, 'transport_error'],
+    ['lookup', 'broken response body', { brokenBody: true }, 'transport_error'],
+    ['lookup', 'invalid JSON', { invalidJson: true }, 'invalid_json'],
+    ['lookup', 'non-array response', { replies: missing }, 'malformed_reply'],
+    ['lookup', 'conflicting fields', { replies: [{ ...missing, result: false }] }, 'malformed_reply'],
+    ['fallback', 'second NOSCRIPT', { replies: [missing] }, null],
+    ['concurrent', 'truncated pipeline', { replies: [missing] }, 'length_mismatch'],
+    ['concurrent', 'oversized pipeline', { replies: [allowed, missing, allowed] }, 'length_mismatch'],
+  ])('stops native %s on %s', async (stage, _case, step, warning) => {
     const fallback = stage === 'fallback';
     const concurrent = stage === 'concurrent';
     const stats = observeTransmissions(originalFetch, ...(fallback ? [{ replies: [missing] }] : []), step);
@@ -182,12 +191,15 @@ describe('temporary session Redis transport', () => {
       expect(reason).toMatchObject(unavailable);
       expect(reason.cause).toBeUndefined();
     }
+    if (warning === null) expect(logger.warn).not.toHaveBeenCalled();
+    else expectTransportWarning(step.loss ? { reason: warning } : { reason: warning, status: step.status ?? 200 });
   });
 
   /** A genuine cache miss permits exactly one EVAL with the original script and identity. */
   it.each([false, true])('allows a valid native decision with cache miss %s', async (miss) => {
     const stats = observeTransmissions(originalFetch, { replies: [miss ? missing : allowed] });
     await expect(execute(client)).resolves.toEqual({ status: 'allowed' });
+    expect(logger.warn).not.toHaveBeenCalled();
     const count = miss ? 2 : 1;
     expect(stats).toEqual({ calls: count, attempts: count, posts: count, alternate: 0, valid: true,
       batches: miss ? [['evalsha'], ['eval']] : [['evalsha']] });
@@ -200,6 +212,25 @@ describe('temporary session Redis transport', () => {
     const stats = observeTransmissions(originalFetch, { [phase]: () => controller.abort() });
     await expect(execute(client)).rejects.toMatchObject(unavailable);
     expect(stats).toMatchObject({ calls: 1, attempts: 1, posts: 1, alternate: 0, valid: true });
+    expectTransportWarning(phase === 'received' ? { reason: 'aborted' } : { reason: 'aborted', status: 200 });
+  });
+
+  /** A redirected success must be discarded without logging its body or destination. */
+  it('refuses an already redirected HTTP 200', async () => {
+    const response = reply([allowed]);
+    Object.defineProperty(response, 'redirected', { value: true });
+    intercept(response);
+    await expect(execute(client)).rejects.toMatchObject(unavailable);
+    expectTransportWarning({ reason: 'redirect', status: 200 });
+  });
+
+  /** A failed warning must never replace the generic error at the SDK boundary. */
+  it('preserves the transport error when logging throws', async () => {
+    intercept(reply(missing, 503));
+    /** Simulate a failing log sink after a refused request. */
+    logger.warn.mockImplementationOnce(() => { throw new Error('logger failure'); });
+    await expect(client.time()).rejects.toThrow('temporary session Redis transport is unavailable');
+    expectTransportWarning({ reason: 'http_refused', status: 503 });
   });
 
   /** The dedicated sender must not translate another SDK endpoint into a pipeline. */

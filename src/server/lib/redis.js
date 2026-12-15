@@ -162,6 +162,9 @@ function readRuntimePairCredentials(runtimePair) {
  * @returns {Promise<Array>} raw aligned replies for individual Lua validation
  */
 async function sendTemporarySessionPipeline(client, endpoint, request) {
+  let signal;
+  let status;
+  let reason = 'transport_error';
   try {
     const { path, body } = request;
     if (!Array.isArray(path) || path.length !== 1 || path[0] !== 'pipeline'
@@ -172,18 +175,21 @@ async function sendTemporarySessionPipeline(client, endpoint, request) {
     // Ignore any per-request overrides and restrict dispatch to the fixed endpoint.
     const headers = client.client.headers;
     if (!headers?.authorization) throw new Error();
-    const signal = createRedisRequestSignal();
+    signal = createRedisRequestSignal();
     const response = await fetch(endpoint, {
       method: 'POST',
       headers: { ...headers, 'upstash-sync-token': client.readYourWritesSyncToken },
       cache: 'no-store',
-      redirect: 'error',
+      // Reject redirects below so Fetch exposes the status without following the Location.
+      redirect: 'manual',
       body: new Blob([JSON.stringify(body)]).stream(),
       duplex: 'half',
       keepalive: false,
       signal,
     });
-    if (response.status !== 200 || response.redirected) {
+    status = response.status;
+    if (status !== 200 || response.redirected) {
+      reason = response.redirected || [301, 302, 303, 307, 308].includes(status) ? 'redirect' : 'http_refused';
       await response.body?.cancel();
       throw new Error();
     }
@@ -192,7 +198,12 @@ async function sendTemporarySessionPipeline(client, endpoint, request) {
     client.readYourWritesSyncToken = syncToken;
     const replies = await response.json();
     signal.throwIfAborted();
-    if (!Array.isArray(replies) || replies.length !== body.length) throw new Error();
+    reason = 'malformed_reply';
+    if (!Array.isArray(replies)) throw new Error();
+    if (replies.length !== body.length) {
+      reason = 'length_mismatch';
+      throw new Error();
+    }
     // Only unambiguous command errors may reach the SDK's NOSCRIPT wrapper.
     for (const reply of replies) {
       if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new Error();
@@ -202,7 +213,18 @@ async function sendTemporarySessionPipeline(client, endpoint, request) {
     }
     client.readYourWritesSyncToken = syncToken;
     return replies;
-  } catch {
+  } catch (error) {
+    try {
+      if (signal?.aborted || error?.name === 'AbortError' || error?.name === 'TimeoutError') {
+        reason = 'aborted';
+      } else if (status === 200 && error?.name === 'SyntaxError') {
+        reason = 'invalid_json';
+      }
+      const fields = Number.isInteger(status) ? { reason, status } : { reason };
+      logger.warn(fields, 'Temporary session Redis transport failed');
+    } catch {
+      // Diagnostics must never change the error observed by the SDK.
+    }
     throw new Error('temporary session Redis transport is unavailable');
   }
 }
