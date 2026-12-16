@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-16` - `Local Gate 1 test setup` — The README now documents `node scripts/prepare-gate1-test-lock.cjs`. The helper verifies or creates the historical lockfile from `8c68fd9e` without overwriting existing files or installing historical dependencies.
+
 - `2026-12-16` - `Gate 1 compatibility with Next.js 16.5.2` — Verify the archive reader against its host version and exact digest. CI supplies the original lockfile from `8c68fd9e` to the historical static tests and keeps the archived build target at 16.3.3.
 
 - `2026-12-14` - `Restart transport coverage` — Offline tests check plain and BOM-prefixed JSON in strings and byte streams, request aborts during response reads, and the first failure recorded by an explicit stop.

@@ -104,6 +104,8 @@ jobs:
           second_headers="$RUNNER_TEMP/next-image-second.headers"
           second_body="$RUNNER_TEMP/next-image-second.png"
           second_status_file="$RUNNER_TEMP/next-image-second.status"
+          webp_headers="$RUNNER_TEMP/next-image-webp.headers"
+          webp_body="$RUNNER_TEMP/next-image.webp"
           invalid_headers="$RUNNER_TEMP/next-image-invalid.headers"
           invalid_body="$RUNNER_TEMP/next-image-invalid.png"
           image_url='http://127.0.0.1:3000/_next/image?url=%2Ffavicon.png&w=64&q=75'
@@ -136,11 +138,37 @@ jobs:
             return 0
           }
 
+          # Next can serve the original PNG with HTTP 200 and cache it if Sharp fails.
+          # Require a WebP response header ($1) and RIFF size field followed by WEBP
+          # in the body ($2) so a cached or mislabeled PNG cannot pass as a conversion.
+          assert_webp_response() {
+            local headers_file="$1"
+            local body_file="$2"
+            local signature
+
+            if ! grep -Eiq $'^content-type:[[:space:]]*image/webp([[:space:]]*;.*)?\r?$' \
+              "$headers_file"; then
+              echo 'Expected image/webp from the PNG conversion.' >&2
+              return 1
+            fi
+            signature="$(od -An -N12 -tx1 "$body_file" | tr -d '[:space:]')"
+            if [[ ! "$signature" =~ ^52494646[0-9a-f]{8}57454250$ ]]; then
+              echo 'Converted image is missing the RIFF/WebP signature.' >&2
+              return 1
+            fi
+          }
+
           printf 'Content-Type: image/png\r\n' >"$invalid_headers"
           printf 'not a png' >"$invalid_body"
           if assert_png_response 'Invalid fixture' "$invalid_headers" "$invalid_body" \
             >/dev/null 2>&1; then
             echo 'PNG smoke assertion accepted a non-PNG image/png fixture.' >&2
+            exit 1
+          fi
+
+          printf 'Content-Type: image/webp\r\n' >"$invalid_headers"
+          if assert_webp_response "$invalid_headers" public/favicon.png >/dev/null 2>&1; then
+            echo 'WebP smoke assertion accepted the original PNG.' >&2
             exit 1
           fi
 
@@ -208,3 +236,14 @@ jobs:
             echo 'Second image optimizer response did not report a cache HIT.' >&2
             exit 1
           fi
+
+          webp_status="$(curl --silent --show-error --max-time 15 \
+            --header 'Accept: image/webp' \
+            --dump-header "$webp_headers" \
+            --output "$webp_body" \
+            --write-out '%{http_code}' "$image_url")"
+          if [[ "$webp_status" != 200 ]]; then
+            echo 'WebP conversion did not return HTTP 200.' >&2
+            exit 1
+          fi
+          assert_webp_response "$webp_headers" "$webp_body"

@@ -13,8 +13,8 @@ const { z } = require('zod');
 const { RestartError, failureCode, statsSchema, FAILURE_CODES } = require('./gate1-restart-transport.js');
 
 const ROOT = path.resolve(__dirname, '..');
-// Reviewed session ceiling with Next 16.5.2 and Sharp 0.35.6. The hosted reference remains historical.
-const APP_BASE = '692f3023cf41c4e51d177d8b674e2de2e547df59';
+// Pin the reviewed session ceiling and patched dependency lock. The hosted reference remains historical.
+const APP_BASE = 'ba3681a71b01a3cb7c1dff294ed62f9861a54c13';
 const HOSTED_REFERENCE = Object.freeze({ deploymentId: 'dpl_AaGEjVjtrjaiLbHqAyCKYfdFraU6',
   gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e', nextBuildId: 'VjEJE3geVJngqDN7JymXV' });
 const LIMITS = Object.freeze({ decisions: 402, concurrency: 4, clockReads: 2,
@@ -36,7 +36,7 @@ const APP_HASHES = Object.freeze({
   'src/server/lib/redis.js': 'e06ff0ca0dbb30478a1c780f93cbf6206b001094ab0d1f927013e0f210df9a4c',
   'src/shared/logger.js': '9c639293c0214062a1c3289b9bb3dae7c7dbdf1e1cf5d578e000a41d7bd0ec55',
   'package.json': 'a4f257e969ba497b1b12be8c87926e6ad058c91c21d11564531ec0fe0c01e895',
-  'package-lock.json': '283d4610a64ad8042fd5a66ba4441381b2ce892502db1c1516fbede43bec53a3',
+  'package-lock.json': '256a2599a3281fa0ed8733ab6a943dba39d713f766278311eca2324619399dce',
 });
 const HARNESS_FILES = Object.freeze(['scripts/gate1-restart-continuity.js',
   'scripts/gate1-restart-worker.mjs', 'scripts/gate1-restart-transport.js',
