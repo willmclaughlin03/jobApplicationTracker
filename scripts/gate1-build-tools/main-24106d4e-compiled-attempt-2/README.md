@@ -49,23 +49,21 @@ or content-mismatched entries fail with fixed sanitized categories. The original
 in-container exact source verification remains unchanged.
 
 Host preparation supports the standalone bundle at
-`node_modules/next/dist/compiled/tar/index.min.js` from either supported installation:
+`node_modules/next/dist/compiled/tar/index.min.js` from these installations.
 
 | Host Next version | Approved reader SHA-256 |
 | --- | --- |
 | 16.2.12 (existing shared host) | `7f02d0edb684eafcc2bef85c66b3ab6083c26adfc5b583a6726a910cffa2c603` |
-| 16.3.3 (locked application and CI installation) | `afc929b535e65468c4891a31b2243f3e6a24874707135b8e183ddc4e7cabba77` |
+| 16.3.3 (historical application) | `afc929b535e65468c4891a31b2243f3e6a24874707135b8e183ddc4e7cabba77` |
+| 16.5.2 (current repository and CI) | `afc929b535e65468c4891a31b2243f3e6a24874707135b8e183ddc4e7cabba77` |
 
-The 16.3.3 reader matches the preserved npm package after checking that package's
-integrity against `package-lock.json`. The actual reader bytes must match one of
-these exact hashes before loading. Both the supported digest map and the digest
-actually used are bound into the approval contract; archive verification reports
-the actual digest. Unrecognized bytes still fail with `archive_parser`.
-
-The repository manifest and lockfile remain pinned to Next 16.3.3, matching the
-selected application's offline build inputs. Supporting the older shared host
-does not change that build version. No parser is downloaded, copied into the
-container, or used as Next application-build evidence.
+The 16.5.2 npm tarball passed the current lockfile's SHA-512 integrity check.
+Its reader matched the installed file byte for byte and has the same SHA-256
+as the verified 16.3.3 reader. The loader checks the digest for the installed
+host version before loading and rejects unknown versions or bytes with
+`archive_parser`. The selected historical application still builds against
+its own Next 16.3.3 inputs. Host reader verification provides no application
+build evidence.
 
 The preflight uses the existing reader without extraction or link traversal. It
 accepts only uncompressed TAR, caps archive/payload at 128 MiB, expected files at
@@ -164,10 +162,29 @@ Checkout validation retains `autocrlf=true` and `filemode=false`. Archive creati
 overrides `core.autocrlf=false` and `core.eol=lf` for that Git command only. The archive
 must then match every selected committed blob exactly; no normalization is accepted.
 The digest binds both policies, archive verification counts, the approved host-reader
-digest map and the actual reader hash. Switching between the two host readers changes
-the digest and requires fresh preparation and exact-digest approval before execution.
+digest map and the actual reader hash. A change to the map or reader bytes requires
+fresh preparation and exact-digest approval before execution.
 The historical preparation digest above does not approve this revised contract.
 
+The full test suite also covers the frozen static runner for `8c68fd9e`.
+CI checks out only its original lockfile under the fixture path below.
+For a fresh local worktree with that commit available, prepare the same fixture
+from the repository root in PowerShell. Reuse an existing historical checkout
+only if its lockfile already matches. Never install from the fixture.
+
+```powershell
+@'
+const fs = require('node:fs');
+const fixture = '.tmp/worktrees/gate1-main-8c68fd9e-compiled';
+const source = '8c68fd9e58f717ff766f39fe4c90325fc113e722:package-lock.json';
+const lock = require('node:child_process').execFileSync('git', ['show', source]);
+fs.mkdirSync(fixture, { recursive: true });
+fs.writeFileSync(fixture + '/package-lock.json', lock, { flag: 'wx' });
+'@ | node -
+```
+
+The static test checks the normalized lockfile SHA-256 against
+`f6af332dffbbbcbd8aca4b816201fa5756e25d2e7249e1cd2c0cd9c3343b9f1a`.
 Run `npx --no-install jest --config jest.gate1-build-tools.config.cjs --ci --runInBand --no-cache`
 for the tracked CJS suites in Node, with no transforms, inBand and no cache.
 CI invokes this configuration directly to preserve the reviewed `package.json`
