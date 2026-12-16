@@ -14,7 +14,7 @@ const { RestartError, failureCode, statsSchema, FAILURE_CODES } = require('./gat
 
 const ROOT = path.resolve(__dirname, '..');
 // Pin the reviewed session ceiling and patched dependency lock. The hosted reference remains historical.
-const APP_BASE = 'ba3681a71b01a3cb7c1dff294ed62f9861a54c13';
+const APP_BASE = 'aa50044e31ce080855f77820e4475aaed5b59c4f';
 const HOSTED_REFERENCE = Object.freeze({ deploymentId: 'dpl_AaGEjVjtrjaiLbHqAyCKYfdFraU6',
   gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e', nextBuildId: 'VjEJE3geVJngqDN7JymXV' });
 const LIMITS = Object.freeze({ decisions: 402, concurrency: 4, clockReads: 2,
@@ -36,7 +36,7 @@ const APP_HASHES = Object.freeze({
   'src/server/lib/redis.js': 'e06ff0ca0dbb30478a1c780f93cbf6206b001094ab0d1f927013e0f210df9a4c',
   'src/shared/logger.js': '9c639293c0214062a1c3289b9bb3dae7c7dbdf1e1cf5d578e000a41d7bd0ec55',
   'package.json': 'a4f257e969ba497b1b12be8c87926e6ad058c91c21d11564531ec0fe0c01e895',
-  'package-lock.json': '256a2599a3281fa0ed8733ab6a943dba39d713f766278311eca2324619399dce',
+  'package-lock.json': 'fa874ff39004bb3b119f2c7ae2a7f737bf20cb939e6f1252903fa347611001f5',
 });
 const HARNESS_FILES = Object.freeze(['scripts/gate1-restart-continuity.js',
   'scripts/gate1-restart-worker.mjs', 'scripts/gate1-restart-transport.js',
