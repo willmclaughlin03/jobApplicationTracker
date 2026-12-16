@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-16` - `Sharp fallback detection and dependency fixes` — A cached original PNG could pass the Sharp smoke test after a failed conversion. CI now checks the WebP content type and signature. Updated cross-spawn, DOMPurify, Nano ID, source-map-js, ws and Zod within their existing ranges and pinned restart checks to `ba3681a7`.
+
 - `2026-12-16` - `Next.js and Sharp security update` — Next.js 16.3.3 and the Sharp 0.35.4 override retained vulnerable image processing dependencies. Upgrade Next.js and its ESLint config to 16.5.2, remove the override to resolve Sharp 0.35.6, and refresh restart attribution against `692f3023`.
 
 - `2026-12-14` - `Restart request validation` — The guard stripped a leading BOM during inspection but forwarded the original bytes. Keep the BOM visible so JSON parsing rejects it before dispatch. Report a request abort after dispatch as `transport_uncertain` while preserving pre-send cancellation and explicit stop reasons.
