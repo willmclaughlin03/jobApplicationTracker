@@ -5,10 +5,11 @@
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 
-// Host preparation supports the existing shared installation and the application's locked Next version.
+// Pin host readers independently of the historical application version in qualify-build.cjs.
 const PARSER_SHA256S = Object.freeze({
   '16.2.12': '7f02d0edb684eafcc2bef85c66b3ab6083c26adfc5b583a6726a910cffa2c603',
   '16.3.3': 'afc929b535e65468c4891a31b2243f3e6a24874707135b8e183ddc4e7cabba77',
+  '16.5.2': 'afc929b535e65468c4891a31b2243f3e6a24874707135b8e183ddc4e7cabba77',
 });
 const CAPS = Object.freeze({ archive: 128 * 1024 * 1024, payload: 128 * 1024 * 1024, files: 4096, entries: 8192, metadata: 256 * 1024, ms: 30000 });
 const CODES = Object.freeze(['archive_parser', 'archive_format', 'archive_path', 'archive_limit', 'archive_duplicate', 'archive_link', 'archive_extra', 'archive_missing', 'archive_content']);
@@ -36,7 +37,8 @@ function loadReader() {
     const stat = fs.lstatSync(readerPath);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) throw new ArchiveError('archive_parser');
     const parserSha256 = crypto.createHash('sha256').update(fs.readFileSync(readerPath)).digest('hex');
-    if (!Object.values(PARSER_SHA256S).includes(parserSha256)) throw new ArchiveError('archive_parser');
+    const hostVersion = require('next/package.json').version;
+    if (PARSER_SHA256S[hostVersion] !== parserSha256) throw new ArchiveError('archive_parser');
     const reader = require(readerPath);
     if (typeof reader.Parser !== 'function' || typeof reader.Header !== 'function') throw new ArchiveError('archive_parser');
     return { reader, parserSha256 };

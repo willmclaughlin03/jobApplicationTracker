@@ -42,12 +42,16 @@ afterEach(() => jest.restoreAllMocks());
 describe('exact archive preflight', () => {
   const text = Buffer.from('text\n'), manifest = [blob('src/a.js', text)];
 
-  /** The locked application version must also be usable for CI host preparation after npm ci. */
-  it('approves a host reader for the locked application Next version', () => {
+  /** CI installs the repository lock while the archived application keeps its own reviewed build inputs. */
+  it('pins a reader for the current lock and preserves the historical build target', () => {
+    const project = require('../../../../package.json');
     const lock = require('../../../../package-lock.json');
     const next = lock.packages['node_modules/next'].version;
-    expect(next).toBe(runner.VERSIONS.next);
+    expect(next).toBe(project.dependencies.next);
+    expect(lock.packages[''].dependencies.next).toBe(next);
     expect(tool.PARSER_SHA256S[next]).toMatch(/^[a-f0-9]{64}$/);
+    expect(runner.VERSIONS.next).toBe('16.3.3');
+    expect(tool.PARSER_SHA256S[runner.VERSIONS.next]).toMatch(/^[a-f0-9]{64}$/);
   });
 
   /** Verify the installed bundle against its version's pin and expose its measured digest for evidence. */
@@ -119,6 +123,12 @@ describe('exact archive preflight', () => {
 
   it('rejects a changed parser before invoking it', () => {
     jest.spyOn(fs, 'readFileSync').mockReturnValue(Buffer.from('different reader'));
+    expect(() => tool.loadReader()).toThrow('archive_parser');
+  });
+
+  /** Keep the installed bytes intact and change only the host version to exercise the version pin. */
+  it('rejects known reader bytes from an unreviewed host version', () => {
+    jest.replaceProperty(require('next/package.json'), 'version', '0.0.0');
     expect(() => tool.loadReader()).toThrow('archive_parser');
   });
 
