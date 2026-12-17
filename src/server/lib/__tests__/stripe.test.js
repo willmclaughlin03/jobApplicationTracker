@@ -456,6 +456,92 @@ describe('stripe runtime narrow module', () => {
     }
   });
 
+  /**
+   * Exercise each mode independently so a valid inactive secret cannot mask
+   * a configuration failure in the signing secret selected by the API key.
+   */
+  describe.each(['test', 'live'])('webhook configuration in %s mode', (mode) => {
+    const active = `STRIPE_WEBHOOK_SECRET_${mode.toUpperCase()}`;
+    const inactive = mode === 'test' ? 'STRIPE_WEBHOOK_SECRET_LIVE' : 'STRIPE_WEBHOOK_SECRET_TEST';
+    const apiKey = `sk_${mode}_fixture`;
+
+    /**
+     * Check the exact signing value returned for each mode when the configured
+     * secret includes surrounding whitespace from copying or pasting.
+     */
+    it.each([
+      ['leading space', ' whsec_fixture'],
+      ['trailing space', 'whsec_fixture '],
+      ['trailing newline', 'whsec_fixture\n'],
+      ['mixed whitespace', '\t whsec_fixture \r\n'],
+    ])('trims %s from the active webhook secret', (_label, secret) => {
+      const { getActiveStripeWebhookSecret } = require('../stripeRuntime.js');
+
+      expect(getActiveStripeWebhookSecret({
+        STRIPE_SECRET_KEY: apiKey,
+        [active]: secret,
+      })).toBe('whsec_fixture');
+    });
+
+    /**
+     * Use snapshots for malformed values, including types and control bytes
+     * that process.env can coerce. Explicit keys bypass the mode cache, so
+     * these cases can share the module without rebuilding the SDK each time.
+     */
+    it.each([
+      ['non-string input', 123, 'Missing'],
+      ['empty input', '', 'Missing'],
+      ['blank input', ' \t', 'Missing'],
+      ['wrong prefix', 'other_fixture', 'Invalid'],
+      ['prefix alone', 'whsec_', 'Invalid'],
+      ['blank suffix', 'whsec_ \t', 'Invalid'],
+      ['embedded space', 'whsec_fix ture', 'Invalid'],
+      ['embedded newline with padding', ' whsec_fix\nture ', 'Invalid'],
+      ['tab', 'whsec_fix\tture', 'Invalid'],
+      ['Unicode space', 'whsec_fix\u00a0ture', 'Invalid'],
+      ['NUL', 'whsec_fix\u0000ture', 'Invalid'],
+      ['DEL', 'whsec_fix\u007fture', 'Invalid'],
+      ['C1 control', 'whsec_fix\u009fture', 'Invalid'],
+    ])('rejects %s without falling back to the inactive secret', (_label, secret, reason) => {
+      const { getActiveStripeWebhookSecret } = require('../stripeRuntime.js');
+      const snapshot = {
+        STRIPE_SECRET_KEY: apiKey,
+        [active]: secret,
+        [inactive]: 'whsec_inactive',
+      };
+
+      expect(() => getActiveStripeWebhookSecret(snapshot)).toThrow(expect.objectContaining({
+        name: 'WebhookVerifierNotConfiguredError',
+        code: 'WEBHOOK_VERIFIER_NOT_CONFIGURED',
+        statusCode: 503,
+        message: `${reason} ${active} environment variable`,
+      }));
+    });
+
+    /**
+     * Rotate only the active signing secret with a warm client. The malformed
+     * inactive value must not block exact reads before or after recovery.
+     */
+    it('rejects a bad rotation and accepts a correction without resetting the client', () => {
+      process.env.STRIPE_SECRET_KEY = apiKey;
+      process.env[active] = 'whsec_!';
+      process.env[inactive] = 'whsec_';
+      const { getStripeClient, getActiveStripeWebhookSecret } = loadStripeRuntimeModule();
+      const client = getStripeClient();
+
+      expect(getActiveStripeWebhookSecret()).toBe('whsec_!');
+      process.env[active] = 'whsec_';
+      expect(getActiveStripeWebhookSecret).toThrow(expect.objectContaining({
+        code: 'WEBHOOK_VERIFIER_NOT_CONFIGURED',
+        statusCode: 503,
+      }));
+
+      process.env[active] = 'whsec_rotated-+/=._';
+      expect(getActiveStripeWebhookSecret()).toBe('whsec_rotated-+/=._');
+      expect(getStripeClient()).toBe(client);
+    });
+  });
+
   it('reads the active webhook secret dynamically for the cached mode', () => {
     process.env.STRIPE_SECRET_KEY = 'sk_test_runtime_webhook';
     process.env.STRIPE_WEBHOOK_SECRET_TEST = 'whsec_runtime_first';

@@ -65,6 +65,13 @@ const StripeConfigSchema = z.object({
   ),
 }).strict();
 
+// After trimming, require signing material beyond the public prefix and
+// reject any remaining whitespace or control characters.
+const StripeWebhookSecretSchema = z.string()
+  .startsWith(STRIPE_WEBHOOK_SECRET_PREFIX)
+  .min(STRIPE_WEBHOOK_SECRET_PREFIX.length + 1)
+  .regex(/^[^\s\p{Cc}]+$/u);
+
 /**
  * Build the shared Stripe runtime configuration error type.
  *
@@ -313,7 +320,7 @@ export function getActiveStripeWebhookSecret(env = process.env) {
     throw createWebhookConfigError(`Missing ${envVarName} environment variable`);
   }
 
-  if (!secret.startsWith(STRIPE_WEBHOOK_SECRET_PREFIX)) {
+  if (!StripeWebhookSecretSchema.safeParse(secret).success) {
     throw createWebhookConfigError(`Invalid ${envVarName} environment variable`);
   }
 

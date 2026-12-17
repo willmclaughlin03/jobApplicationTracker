@@ -15,6 +15,10 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-17` - `Stripe webhook secret padding` — The webhook endpoint returned HTTP 503 when an otherwise valid signing secret had a leading space or trailing newline. The getter now trims the value before schema validation. Interior whitespace and empty suffixes still trigger the existing configuration error.
+
+- `2026-12-17` - `Stripe webhook secret validation` — The verifier could accept the public prefix alone as a signing key. Require a nonempty suffix and reject whitespace or control characters without trimming. Malformed secrets now return a generic 503 before signature verification.
+
 - `2026-12-16` - `Development dependency advisories` — Patched brace-expansion, Browserslist, js-yaml, fast-copy, postcss-selector-parser and semver. Updated TypeScript ESLint to resolve minimatch 11.0.10. The full audit cleared all three high findings and ten moderate findings. The 18 remaining moderate entries trace to Jest's glob dependency.
 
 - `2026-12-16` - `Sharp fallback detection and dependency fixes` — A cached original PNG could pass the Sharp smoke test after a failed conversion. CI now checks the WebP content type and signature. Updated cross-spawn, DOMPurify, Nano ID, source-map-js, ws and Zod within their existing ranges and pinned restart checks to `ba3681a7`.
