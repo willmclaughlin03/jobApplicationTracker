@@ -65,8 +65,8 @@ const StripeConfigSchema = z.object({
   ),
 }).strict();
 
-// Validate the exact signing material Stripe will use. The public prefix
-// alone cannot authenticate an event, and trimming would change the key.
+// After trimming, require signing material beyond the public prefix and
+// reject any remaining whitespace or control characters.
 const StripeWebhookSecretSchema = z.string()
   .startsWith(STRIPE_WEBHOOK_SECRET_PREFIX)
   .min(STRIPE_WEBHOOK_SECRET_PREFIX.length + 1)
@@ -314,9 +314,9 @@ export function getActiveStripeWebhookSecret(env = process.env) {
     ? inferStripeMode(parseStripeConfig(rawEnvSecretKey).secretKey)
     : cachedStripeConfig?.mode ?? getConfiguredStripeMode();
   const envVarName = STRIPE_WEBHOOK_SECRET_ENV_VARS[mode];
-  const secret = env?.[envVarName];
+  const secret = normalizeEnvValue(env?.[envVarName]);
 
-  if (typeof secret !== 'string' || !/\S/.test(secret)) {
+  if (!secret) {
     throw createWebhookConfigError(`Missing ${envVarName} environment variable`);
   }
 

@@ -466,6 +466,24 @@ describe('stripe runtime narrow module', () => {
     const apiKey = `sk_${mode}_fixture`;
 
     /**
+     * Check the exact signing value returned for each mode when the configured
+     * secret includes surrounding whitespace from copying or pasting.
+     */
+    it.each([
+      ['leading space', ' whsec_fixture'],
+      ['trailing space', 'whsec_fixture '],
+      ['trailing newline', 'whsec_fixture\n'],
+      ['mixed whitespace', '\t whsec_fixture \r\n'],
+    ])('trims %s from the active webhook secret', (_label, secret) => {
+      const { getActiveStripeWebhookSecret } = require('../stripeRuntime.js');
+
+      expect(getActiveStripeWebhookSecret({
+        STRIPE_SECRET_KEY: apiKey,
+        [active]: secret,
+      })).toBe('whsec_fixture');
+    });
+
+    /**
      * Use snapshots for malformed values, including types and control bytes
      * that process.env can coerce. Explicit keys bypass the mode cache, so
      * these cases can share the module without rebuilding the SDK each time.
@@ -477,11 +495,9 @@ describe('stripe runtime narrow module', () => {
       ['wrong prefix', 'other_fixture', 'Invalid'],
       ['prefix alone', 'whsec_', 'Invalid'],
       ['blank suffix', 'whsec_ \t', 'Invalid'],
-      ['leading space', ' whsec_fixture', 'Invalid'],
-      ['trailing space', 'whsec_fixture ', 'Invalid'],
       ['embedded space', 'whsec_fix ture', 'Invalid'],
+      ['embedded newline with padding', ' whsec_fix\nture ', 'Invalid'],
       ['tab', 'whsec_fix\tture', 'Invalid'],
-      ['trailing newline', 'whsec_fixture\n', 'Invalid'],
       ['Unicode space', 'whsec_fix\u00a0ture', 'Invalid'],
       ['NUL', 'whsec_fix\u0000ture', 'Invalid'],
       ['DEL', 'whsec_fix\u007fture', 'Invalid'],
