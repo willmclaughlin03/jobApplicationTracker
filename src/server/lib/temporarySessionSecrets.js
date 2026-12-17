@@ -33,10 +33,28 @@ const hmacSecretSchema = z.object({
   previous: hmacKeyEntrySchema.nullable(),
 }).strict();
 
+/**
+ * Check the original Redis token before installing a pair or using a client.
+ * Both boundaries share these rules so neither can normalize a malformed token.
+ *
+ * @param {unknown} token untrusted Redis credential
+ * @returns {string|null} fixed diagnostic code, or null for a valid token
+ */
+export function getRedisTokenValidationError(token) {
+  if (token === undefined || token === null) return 'token_missing';
+  if (typeof token !== 'string') return 'token_not_string';
+  if (token.length === 0) return 'token_empty';
+  if (token.length > MAX_REDIS_TOKEN_LENGTH) return 'token_too_long';
+  // Fetch requires the Upstash Authorization header to fit in a ByteString.
+  if (/[\s\p{Cc}\u0100-\u{10ffff}]/u.test(token)) return 'token_invalid_characters';
+  return null;
+}
+
 const redisSecretSchema = z.object({
   schemaVersion: z.literal(1),
   url: z.string().min(1).max(MAX_REDIS_URL_LENGTH),
-  token: z.string().min(1).max(MAX_REDIS_TOKEN_LENGTH),
+  // Keep the loader's public failure generic for every invalid token.
+  token: z.string().refine((token) => getRedisTokenValidationError(token) === null),
 }).strict();
 
 /**

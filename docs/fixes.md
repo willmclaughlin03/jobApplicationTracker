@@ -15,6 +15,10 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-17` - `Redis authorization header failures` — The loader could cache a token that Fetch rejected on first use. Reject code units above U+00FF before caching credentials or reusing a client. Existing whitespace and control checks still exclude U+00A0 and allow U+00A1 through U+00FF.
+
+- `2026-12-17` - `Malformed Redis tokens` — Tokens containing whitespace or control characters could enter the credential cache or reach an existing client. Reject them without trimming before storing credentials or reusing a client. The deployed loader records one sanitized failure until reset.
+
 - `2026-12-17` - `Stripe webhook secret padding` — The webhook endpoint returned HTTP 503 when an otherwise valid signing secret had a leading space or trailing newline. The getter now trims the value before schema validation. Interior whitespace and empty suffixes still trigger the existing configuration error.
 
 - `2026-12-17` - `Stripe webhook secret validation` — The verifier could accept the public prefix alone as a signing key. Require a nonempty suffix and reject whitespace or control characters without trimming. Malformed secrets now return a generic 503 before signature verification.

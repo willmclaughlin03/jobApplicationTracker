@@ -460,12 +460,19 @@ describe('/api/auth/session production/Vercel composition', () => {
     ['HMAC malformed', '{malformed-hmac-sentinel', 'valid', 'hmac', 'present', 'present'],
     ['Redis missing', 'valid', undefined, 'redis', 'present', 'missing'],
     ['Redis malformed', 'valid', '{malformed-redis-sentinel', 'redis', 'present', 'present'],
+    ['Redis blank token', 'valid', JSON.stringify({
+      schemaVersion: 1, url: TEST_REDIS_URL, token: ' \t',
+    }), 'redis', 'present', 'present'],
+    ['Redis embedded control', 'valid', JSON.stringify({
+      schemaVersion: 1, url: TEST_REDIS_URL, token: TEST_REDIS_TOKEN + '\u0001suffix',
+    }), 'redis', 'present', 'present'],
   ])('observes %s then cached failure on the real route before downstream work', async (
     _label, hmac, redis, stage, hmacInput, redisInput
   ) => {
     installPreviewSecretsProbe();
     if (hmac !== 'valid') restoreEnvironmentVariable('TEMPORARY_SESSION_CEILING_HMAC_KEYRING_JSON', hmac);
     if (redis !== 'valid') restoreEnvironmentVariable('TEMPORARY_SESSION_CEILING_UPSTASH_JSON', redis);
+    const fetchSpy = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('unexpected fetch'));
     const route = loadSessionRoute();
     const observations = [];
     for (const marker of ['a'.repeat(32), 'b'.repeat(32)]) {
@@ -498,6 +505,8 @@ describe('/api/auth/session production/Vercel composition', () => {
     expect(observations[1].loaderStateBefore).toEqual({ hasCachedPair: false, permanentFailure: true });
     expect(mockRedisConstructor).not.toHaveBeenCalled();
     expect(mockRedisEvalsha).not.toHaveBeenCalled();
+    expect(mockRedisEval).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
     expect(mockCreateServerClient).not.toHaveBeenCalled();
     expect(mockSupabaseGetUser).not.toHaveBeenCalled();
     expectSensitiveValuesAbsentFromLogs(['e'.repeat(64), 'malformed-hmac-sentinel', 'malformed-redis-sentinel']);

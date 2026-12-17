@@ -14,7 +14,7 @@ const { RestartError, failureCode, statsSchema, FAILURE_CODES } = require('./gat
 
 const ROOT = path.resolve(__dirname, '..');
 // Pin the reviewed session ceiling and patched dependency lock. The hosted reference remains historical.
-const APP_BASE = 'aa50044e31ce080855f77820e4475aaed5b59c4f';
+const APP_BASE = '7b38a2613d8fe46152a3ea1ed966d45b0e075bd8';
 const HOSTED_REFERENCE = Object.freeze({ deploymentId: 'dpl_AaGEjVjtrjaiLbHqAyCKYfdFraU6',
   gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e', nextBuildId: 'VjEJE3geVJngqDN7JymXV' });
 const LIMITS = Object.freeze({ decisions: 402, concurrency: 4, clockReads: 2,
@@ -29,11 +29,11 @@ const APP_FILES = Object.freeze(['temporarySessionCeiling', 'temporarySessionRed
 const APP_HASHES = Object.freeze({
   'src/server/lib/temporarySessionCeiling.js': '992405462d0d14efd29576675406173bca4e6e80e740f4554ded48bdebb8b6a5',
   'src/server/lib/temporarySessionRedisScript.js': '97bbc6c974eff02c9254d915f0d935f2c2f0e22a7f0d1c67dec064f66ff73cc1',
-  'src/server/lib/temporarySessionSecrets.js': '18febcbd87a99fe9a8b4f6fc468a62fe4327e0a9d3874c49c74cf872c12bdd89',
+  'src/server/lib/temporarySessionSecrets.js': '4c4fdbbf8bb695d4a5214caef0581d9826ecdbf20e8fa4c5dc10955258d3fb9d',
   'src/server/lib/temporarySessionSource.js': '6b48f9d33eb4489de6aeabe739f62e12ec98c38d2ace21d42a915664b4bcb264',
   'src/server/lib/temporarySessionIdentity.js': 'bc41b44c8f206ec6f34acd2b7044d0ae913bc4e5dcaefada83cab8ec86f31ec0',
   'src/server/lib/temporarySessionTelemetry.js': 'ca3b16153accd047f5b4bf97c6ac8791296c70f0c7d5cf85e8ff0ba93854b6be',
-  'src/server/lib/redis.js': 'e06ff0ca0dbb30478a1c780f93cbf6206b001094ab0d1f927013e0f210df9a4c',
+  'src/server/lib/redis.js': 'a0b738e1bd3e1ac8013e424d61a41190ccfbf1f810dd40d1b9e4b057001bde9c',
   'src/shared/logger.js': '9c639293c0214062a1c3289b9bb3dae7c7dbdf1e1cf5d578e000a41d7bd0ec55',
   'package.json': 'a4f257e969ba497b1b12be8c87926e6ad058c91c21d11564531ec0fe0c01e895',
   'package-lock.json': 'fa874ff39004bb3b119f2c7ae2a7f737bf20cb939e6f1252903fa347611001f5',
