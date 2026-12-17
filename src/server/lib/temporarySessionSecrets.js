@@ -45,7 +45,8 @@ export function getRedisTokenValidationError(token) {
   if (typeof token !== 'string') return 'token_not_string';
   if (token.length === 0) return 'token_empty';
   if (token.length > MAX_REDIS_TOKEN_LENGTH) return 'token_too_long';
-  if (/[\s\p{Cc}]/u.test(token)) return 'token_invalid_characters';
+  // Fetch requires the Upstash Authorization header to fit in a ByteString.
+  if (/[\s\p{Cc}\u0100-\u{10ffff}]/u.test(token)) return 'token_invalid_characters';
   return null;
 }
 

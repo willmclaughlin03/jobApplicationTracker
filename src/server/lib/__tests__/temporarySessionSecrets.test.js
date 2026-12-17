@@ -208,11 +208,17 @@ describe('temporarySessionSecrets instance cache', () => {
 
   /**
    * Concurrent readers must share a single Redis-stage failure for valid JSON
-   * with an invalid token. Only a loader reset may install the corrected pair.
+   * with an invalid character. Reset must preserve valid Latin-1 bytes even
+   * at the maximum token length.
    */
-  it('retains one sanitized token failure until reset and preserves a valid maximum-length token', async () => {
+  it.each([
+    '\u0001', // Control character
+    '\u0100', // First character above Latin-1
+    '\u{1f600}', // Surrogate pair
+    '\ud800', // Lone surrogate
+  ])('retains one sanitized token failure until reset (case %#)', async (invalidCharacter) => {
     const env = vercelEnvironment({
-      TEMPORARY_SESSION_CEILING_UPSTASH_JSON: JSON.stringify(redisSecret('token-sentinel\u0001suffix')),
+      TEMPORARY_SESSION_CEILING_UPSTASH_JSON: JSON.stringify(redisSecret(`token-sentinel${invalidCharacter}suffix`)),
     });
     const onEvent = jest.fn();
     const loader = createTemporarySessionSecrets({ env, onEvent });
@@ -226,7 +232,7 @@ describe('temporarySessionSecrets instance cache', () => {
       expect(result.reason.stack).not.toContain('token-sentinel');
     }
 
-    const corrected = 'a+/=._-'.padEnd(2_048, 'x');
+    const corrected = 'a+/=._-\u00a1\u00ff'.padEnd(2_048, 'x');
     env.TEMPORARY_SESSION_CEILING_UPSTASH_JSON = JSON.stringify(redisSecret(corrected));
     await expect(loader.getRuntimePair()).rejects.toThrow('temporary session secrets are unavailable');
     const diagnostics = loader.getDiagnosticSnapshot();
