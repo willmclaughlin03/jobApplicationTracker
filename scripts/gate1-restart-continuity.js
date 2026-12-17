@@ -14,7 +14,7 @@ const { RestartError, failureCode, statsSchema, FAILURE_CODES } = require('./gat
 
 const ROOT = path.resolve(__dirname, '..');
 // Pin the reviewed session ceiling and patched dependency lock. The hosted reference remains historical.
-const APP_BASE = 'e85e161b729267668cf6d59f9f39b57512f7372c';
+const APP_BASE = '7b38a2613d8fe46152a3ea1ed966d45b0e075bd8';
 const HOSTED_REFERENCE = Object.freeze({ deploymentId: 'dpl_AaGEjVjtrjaiLbHqAyCKYfdFraU6',
   gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e', nextBuildId: 'VjEJE3geVJngqDN7JymXV' });
 const LIMITS = Object.freeze({ decisions: 402, concurrency: 4, clockReads: 2,
@@ -29,7 +29,7 @@ const APP_FILES = Object.freeze(['temporarySessionCeiling', 'temporarySessionRed
 const APP_HASHES = Object.freeze({
   'src/server/lib/temporarySessionCeiling.js': '992405462d0d14efd29576675406173bca4e6e80e740f4554ded48bdebb8b6a5',
   'src/server/lib/temporarySessionRedisScript.js': '97bbc6c974eff02c9254d915f0d935f2c2f0e22a7f0d1c67dec064f66ff73cc1',
-  'src/server/lib/temporarySessionSecrets.js': '03e4b47c10cfc2bd0546c2f3b9ede6d7c0f3f5e34d5f2d02e54b42c46d88c934',
+  'src/server/lib/temporarySessionSecrets.js': '4c4fdbbf8bb695d4a5214caef0581d9826ecdbf20e8fa4c5dc10955258d3fb9d',
   'src/server/lib/temporarySessionSource.js': '6b48f9d33eb4489de6aeabe739f62e12ec98c38d2ace21d42a915664b4bcb264',
   'src/server/lib/temporarySessionIdentity.js': 'bc41b44c8f206ec6f34acd2b7044d0ae913bc4e5dcaefada83cab8ec86f31ec0',
   'src/server/lib/temporarySessionTelemetry.js': 'ca3b16153accd047f5b4bf97c6ac8791296c70f0c7d5cf85e8ff0ba93854b6be',
