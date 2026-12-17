@@ -53,8 +53,16 @@ describe('authRateLimitRedisClient', () => {
     await expect(client.evalsha('sha', [], [])).rejects.toThrow('auth rate limit unavailable');
     expect(global.fetch).toHaveBeenCalledTimes(1);
   });
-  it.each([null, { redis: { ...runtimePair.redis, url: 'http://localhost' } }, { redis: { ...runtimePair.redis, token: '' } }])(
-    'rejects invalid credentials before fetch', (pair) => {
+  /** The auth client reparses supplied credentials before constructing its SDK transport. */
+  it.each([
+    null,
+    { redis: { ...runtimePair.redis, url: 'http://localhost' } },
+    { redis: { ...runtimePair.redis, token: '' } },
+    { redis: { ...runtimePair.redis, token: '   ' } },
+    { redis: { ...runtimePair.redis, token: 'token suffix' } },
+    { redis: { ...runtimePair.redis, token: 'token\u009fsuffix' } },
+  ])(
+    'rejects invalid credentials before fetch (case %#)', (pair) => {
       expect(() => createAuthRateLimitRedisClient(pair, { signal: new AbortController().signal }))
         .toThrow('auth rate limit unavailable');
       expect(global.fetch).not.toHaveBeenCalled();

@@ -79,7 +79,20 @@ describe('temporarySessionSecrets schemas', () => {
     { ...redisSecret(), url: 'https://redis.example.test' },
     { ...redisSecret(), url: 'https://synthetic-gate1.upstash.io/path' },
     { ...redisSecret(), token: '' },
-  ])('rejects malformed or non-Upstash Redis payloads', (payload) => {
+    redisSecret(null),
+    redisSecret(123),
+    redisSecret('x'.repeat(2_049)),
+    redisSecret('   '),
+    redisSecret(' token'),
+    redisSecret('token '),
+    redisSecret('tok en'),
+    redisSecret('tok\ten'),
+    redisSecret('token\r\n'),
+    redisSecret('tok\u00a0en'),
+    redisSecret('tok\u0000en'),
+    redisSecret('tok\u007fen'),
+    redisSecret('tok\u009fen'),
+  ])('rejects malformed or non-Upstash Redis payloads (case %#)', (payload) => {
     expect(() => parseTemporarySessionRedisSecret(payload)).toThrow(
       'temporary session secrets are unavailable'
     );
@@ -191,6 +204,45 @@ describe('temporarySessionSecrets instance cache', () => {
     await expect(loader.getRuntimePair()).resolves.toMatchObject({
       redis: { token: 'corrected-token' },
     });
+  });
+
+  /**
+   * Concurrent readers must share a single Redis-stage failure for valid JSON
+   * with an invalid token. Only a loader reset may install the corrected pair.
+   */
+  it('retains one sanitized token failure until reset and preserves a valid maximum-length token', async () => {
+    const env = vercelEnvironment({
+      TEMPORARY_SESSION_CEILING_UPSTASH_JSON: JSON.stringify(redisSecret('token-sentinel\u0001suffix')),
+    });
+    const onEvent = jest.fn();
+    const loader = createTemporarySessionSecrets({ env, onEvent });
+    const results = await Promise.allSettled([loader.getRuntimePair(), loader.getRuntimePair()]);
+    for (const result of results) {
+      expect(result.status).toBe('rejected');
+      expect(result.reason).toMatchObject({
+        name: 'TemporarySessionSecretsUnavailableError',
+        message: 'temporary session secrets are unavailable',
+      });
+      expect(result.reason.stack).not.toContain('token-sentinel');
+    }
+
+    const corrected = 'a+/=._-'.padEnd(2_048, 'x');
+    env.TEMPORARY_SESSION_CEILING_UPSTASH_JSON = JSON.stringify(redisSecret(corrected));
+    await expect(loader.getRuntimePair()).rejects.toThrow('temporary session secrets are unavailable');
+    const diagnostics = loader.getDiagnosticSnapshot();
+    expect(diagnostics).toMatchObject({
+      validationAttempts: 1, validationStage: 'redis', hmacInput: 'present', redisInput: 'present',
+      hasCachedPair: false, permanentFailure: true,
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain('token-sentinel');
+    expect(JSON.stringify(diagnostics)).not.toContain(KEY_ONE);
+    expect(onEvent.mock.calls).toEqual([['configurationFailed']]);
+
+    loader.reset();
+    const pair = await loader.getRuntimePair();
+    expect(pair.redis.token === corrected).toBe(true);
+    expect(Object.isFrozen(pair.redis)).toBe(true);
+    expect(onEvent.mock.calls).toEqual([['configurationFailed'], ['configurationSucceeded']]);
   });
 
   it('keeps local fixtures instance-stable and reloads them only after reset', async () => {
