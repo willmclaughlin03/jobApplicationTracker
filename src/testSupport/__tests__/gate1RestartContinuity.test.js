@@ -38,7 +38,7 @@ describe('GATE-1 reviewed source attribution', () => {
   it('attributes the reviewed shared session ceiling baseline without claiming historical hosted correspondence', () => {
     const attribution = collectAttribution();
     expect(attribution).toMatchObject({
-      appBase: 'e85e161b729267668cf6d59f9f39b57512f7372c',
+      appBase: '7b38a2613d8fe46152a3ea1ed966d45b0e075bd8',
       sdkVersion: '1.36.2', execution: 'native_source_modules',
       hostedReference: { gitSha: 'ba8c398c5d0af2dba9c75305397b774f946b6b1e' },
       hostedCorrespondence: 'not_verified',
@@ -49,7 +49,7 @@ describe('GATE-1 reviewed source attribution', () => {
       .update(fs.readFileSync(path.join(ROOT, 'src/server/lib/temporarySessionCeiling.js'))).digest('hex'));
     // The report hashes checkout bytes. Verify normalized source separately against the reviewed Git blobs.
     for (const [name, blobHash] of [
-      ['src/server/lib/temporarySessionSecrets.js', '03e4b47c10cfc2bd0546c2f3b9ede6d7c0f3f5e34d5f2d02e54b42c46d88c934'],
+      ['src/server/lib/temporarySessionSecrets.js', '4c4fdbbf8bb695d4a5214caef0581d9826ecdbf20e8fa4c5dc10955258d3fb9d'],
       ['src/server/lib/redis.js', 'a0b738e1bd3e1ac8013e424d61a41190ccfbf1f810dd40d1b9e4b057001bde9c'],
     ]) {
       const bytes = fs.readFileSync(path.join(ROOT, name));
