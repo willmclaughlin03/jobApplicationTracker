@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-17` - `Redis credential validation` — The session loader and Redis client now share a token validator. Offline tests cover cached failures, recovery after reset and session rejection before downstream work. Restart checks verify both changed files against `e85e161b`.
+
 - `2026-12-17` - `Stripe webhook secret trimming` — Test and live modes now trim surrounding whitespace before validating and returning the active signing secret. Regression tests cover spaces, tabs, line endings and embedded whitespace.
 
 - `2026-12-17` - `Stripe webhook signing secrets` — Validate the active signing secret before each signature check in both test and live modes. Offline tests cover secret rotation with a cached client, rejection before body buffering and sanitized error responses.

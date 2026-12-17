@@ -1,6 +1,7 @@
 import { Redis } from '@upstash/redis';
 import { logger } from '../../shared/logger.js';
 import {
+  getRedisTokenValidationError,
   getTemporarySessionRuntimePair,
   resolveTemporarySessionSecretMode,
   TEMPORARY_SESSION_SECRET_MODES,
@@ -9,7 +10,6 @@ import { temporarySessionTelemetry } from './temporarySessionTelemetry.js';
 
 const REDIS_REQUEST_TIMEOUT_MS = 1_500;
 const REDIS_CLIENT_CACHE_LIMIT = 2;
-const REDIS_TOKEN_MAX_LENGTH = 2_048;
 
 let redisClient = null;
 const redisClientCache = [];
@@ -66,6 +66,29 @@ function validateRedisUrl(value, requireUpstash) {
 }
 
 /**
+ * Validate credentials before creating a local snapshot or looking up a client.
+ * Check the URL first to preserve the existing diagnostic when both fields fail.
+ *
+ * @param {unknown} url candidate Redis origin
+ * @param {unknown} token original Redis token
+ * @param {boolean} requireUpstash whether deployed origin rules apply
+ * @returns {boolean} whether the credentials passed both checks
+ */
+function validateRedisCredentials(url, token, requireUpstash) {
+  const urlValidation = validateRedisUrl(url, requireUpstash);
+  if (!urlValidation.valid) {
+    logger.error({ validationError: urlValidation.error }, 'Invalid Redis URL configuration');
+    return false;
+  }
+  const validationError = getRedisTokenValidationError(token);
+  if (validationError) {
+    logger.error({ validationError }, 'Invalid Redis token configuration');
+    return false;
+  }
+  return true;
+}
+
+/**
  * Creates a stable local/test credential snapshot from explicit environment values.
  *
  * Why: local generic integrations may retain explicit credentials while the
@@ -83,6 +106,7 @@ function getLocalCredentialSnapshot() {
   if (localCredentialSnapshot?.url === url && localCredentialSnapshot?.token === token) {
     return localCredentialSnapshot;
   }
+  if (!validateRedisCredentials(url, token, false)) return null;
   localCredentialSnapshot = Object.freeze({
     url,
     token,
@@ -120,8 +144,7 @@ async function resolveGenericCredentials() {
   const mode = resolveTemporarySessionSecretMode();
   if (mode === TEMPORARY_SESSION_SECRET_MODES.VERCEL) {
     try {
-      const runtimePair = await getTemporarySessionRuntimePair();
-      return { credentials: runtimePair.redis, identity: runtimePair.cacheIdentity, requireUpstash: true };
+      return readRuntimePairCredentials(await getTemporarySessionRuntimePair());
     } catch {
       return null;
     } finally {
@@ -130,25 +153,22 @@ async function resolveGenericCredentials() {
   }
   if (mode !== TEMPORARY_SESSION_SECRET_MODES.LOCAL) return null;
   const local = getLocalCredentialSnapshot();
-  return local
-    ? { credentials: local, identity: local.cacheIdentity, requireUpstash: false }
-    : null;
+  return local ? { credentials: local, identity: local.cacheIdentity } : null;
 }
 
 /**
- * Validates a caller-supplied immutable runtime pair.
+ * Validate the supplied or deployed pair before a cache hit can return a client.
+ * Capture the exact URL and token checked here for use on a cache miss.
  *
  * @param {unknown} runtimePair candidate HMAC/Redis snapshot
  * @returns {{credentials: object, identity: object}|null} safe Redis view
  */
 function readRuntimePairCredentials(runtimePair) {
-  if (!runtimePair
-    || !runtimePair.redis
-    || typeof runtimePair.cacheIdentity !== 'object'
-    || runtimePair.cacheIdentity === null) {
-    return null;
-  }
-  return { credentials: runtimePair.redis, identity: runtimePair.cacheIdentity, requireUpstash: true };
+  const { redis, cacheIdentity } = runtimePair ?? {};
+  if (!redis || typeof cacheIdentity !== 'object' || cacheIdentity === null) return null;
+  const { url, token } = redis;
+  if (!validateRedisCredentials(url, token, true)) return null;
+  return { credentials: { url, token }, identity: cacheIdentity };
 }
 
 /**
@@ -233,39 +253,14 @@ async function sendTemporarySessionPipeline(client, endpoint, request) {
  * Constructs one Upstash client from a validated credential snapshot.
  *
  * @param {object} credentials URL/token pair
- * @param {boolean} requireUpstash whether deployed origin rules apply
  * @param {boolean} temporary whether this client consumes temporary session allowance
  * @returns {Redis|null} configured client
  */
-function createRedisClient(credentials, requireUpstash, temporary) {
-  const urlValidation = validateRedisUrl(credentials?.url, requireUpstash);
-  if (!urlValidation.valid) {
-    logger.error({ validationError: urlValidation.error }, 'Invalid Redis URL configuration');
-    return null;
-  }
-
-  const token = credentials?.token;
-  let tokenValidationError = null;
-  if (token === undefined || token === null) {
-    tokenValidationError = 'token_missing';
-  } else if (typeof token !== 'string') {
-    tokenValidationError = 'token_not_string';
-  } else if (token.length === 0) {
-    tokenValidationError = 'token_empty';
-  } else if (token.length > REDIS_TOKEN_MAX_LENGTH) {
-    tokenValidationError = 'token_too_long';
-  }
-  if (tokenValidationError) {
-    logger.error(
-      { validationError: tokenValidationError },
-      'Invalid Redis token configuration'
-    );
-    return null;
-  }
+function createRedisClient(credentials, temporary) {
   try {
     const client = new Redis({
       url: credentials.url,
-      token,
+      token: credentials.token,
       signal: createRedisRequestSignal,
       // The pinned SDK retries once with retry:false. Its base64 decoder also
       // drops Boolean results, masking conflicts with NOSCRIPT before validation.
@@ -317,7 +312,7 @@ export async function getRedisClient(runtimePair) {
     return redisClient;
   }
 
-  const nextClient = createRedisClient(resolved.credentials, resolved.requireUpstash, temporary);
+  const nextClient = createRedisClient(resolved.credentials, temporary);
   if (!nextClient) return null;
   redisClientCache.push({ identity: resolved.identity, temporary, client: nextClient });
   if (redisClientCache.length > REDIS_CLIENT_CACHE_LIMIT) redisClientCache.shift();

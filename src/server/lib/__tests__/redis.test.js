@@ -84,6 +84,12 @@ describe('redis.js', () => {
         ['non-string', { secret: 'non-string-secret' }, 'token_not_string'],
         ['empty', '', 'token_empty'],
         ['oversized', `oversized-secret-${'x'.repeat(2_048)}`, 'token_too_long'],
+        ['blank', '   ', 'token_invalid_characters'],
+        ['leading space', ' secret', 'token_invalid_characters'],
+        ['trailing newline', 'secret\n', 'token_invalid_characters'],
+        ['embedded tab', 'secret\tsuffix', 'token_invalid_characters'],
+        ['Unicode space', 'secret\u00a0suffix', 'token_invalid_characters'],
+        ['control character', 'secret\u009fsuffix', 'token_invalid_characters'],
     ])('rejects a %s Redis token without logging its value', async (_caseName, token, validationError) => {
         const redis = require('../redis.js');
         const runtimePair = Object.freeze({
@@ -126,6 +132,51 @@ describe('redis.js', () => {
             'Invalid Redis URL configuration'
         );
         expect(JSON.stringify(mockLogger.error.mock.calls)).not.toContain('secret');
+    });
+
+    /**
+     * A supplied pair can reuse a known cache identity. Validate its current
+     * token before lookup so an existing client cannot mask malformed input.
+     */
+    it('rejects a malformed supplied token even when the client identity is cached', async () => {
+        const { getRedisClient } = require('../redis.js');
+        const redis = { url: process.env.UPSTASH_REDIS_REST_URL, token: 'a+/=._-'.padEnd(2_048, 'x') };
+        const pair = { redis, cacheIdentity: Object.freeze({}) };
+        const client = await getRedisClient(pair);
+        expect(client.config.token === redis.token).toBe(true);
+
+        const invalid = { ...pair, redis: { ...redis, token: 'secret\u0001suffix' } };
+        await expect(getRedisClient(invalid)).resolves.toBeNull();
+        expect(mockLogger.error.mock.calls).toEqual([[
+            { validationError: 'token_invalid_characters' }, 'Invalid Redis token configuration',
+        ]]);
+        expect(await getRedisClient(pair) === client).toBe(true);
+        expect(mockRedisConstructor).toHaveBeenCalledTimes(1);
+    });
+
+    /**
+     * Restoring the original local token must recover the same cache identity.
+     * An invalid intermediate value must never replace the local snapshot.
+     */
+    it('keeps malformed standalone tokens out of the snapshot and client cache', async () => {
+        process.env.NODE_ENV = 'test';
+        delete process.env.VERCEL;
+        process.env.TEMPORARY_SESSION_CEILING_SECRET_MODE = 'local';
+        const { getRedisClient } = require('../redis.js');
+        const original = process.env.UPSTASH_REDIS_REST_TOKEN;
+        const client = await getRedisClient();
+        expect(client).not.toBeNull();
+
+        for (const token of ['   ', 'secret suffix', 'secret\u007fsuffix']) {
+            process.env.UPSTASH_REDIS_REST_TOKEN = token;
+            await expect(getRedisClient()).resolves.toBeNull();
+            expect(mockLogger.error).toHaveBeenLastCalledWith(
+                { validationError: 'token_invalid_characters' }, 'Invalid Redis token configuration'
+            );
+        }
+        process.env.UPSTASH_REDIS_REST_TOKEN = original;
+        expect(await getRedisClient() === client).toBe(true);
+        expect(mockRedisConstructor).toHaveBeenCalledTimes(1);
     });
 
     /**
@@ -212,6 +263,33 @@ describe('redis.js', () => {
             token: 'deployed-token-one',
         });
     }
+
+    /**
+     * Keep the standalone fixtures valid during a deployed failure. Correcting
+     * the environment and resetting clients must not bypass the loader sentinel.
+     */
+    it('blocks generic Redis after token rejection until the deployed loader resets', async () => {
+        installDeployedPair();
+        const valid = process.env.TEMPORARY_SESSION_CEILING_UPSTASH_JSON;
+        process.env.TEMPORARY_SESSION_CEILING_UPSTASH_JSON = JSON.stringify({
+            ...JSON.parse(valid), token: 'secret suffix',
+        });
+        const { getRedisClient, resetRedisClient } = require('../redis.js');
+        const { temporarySessionSecrets } = require('../temporarySessionSecrets.js');
+
+        await expect(getRedisClient()).resolves.toBeNull();
+        process.env.TEMPORARY_SESSION_CEILING_UPSTASH_JSON = valid;
+        resetRedisClient();
+        await expect(getRedisClient()).resolves.toBeNull();
+        expect(temporarySessionSecrets.getSnapshot()).toEqual({ hasCachedPair: false, permanentFailure: true });
+        expect(mockRedisConstructor).not.toHaveBeenCalled();
+        expect(JSON.stringify(mockLogger.error.mock.calls)).not.toContain('secret suffix');
+
+        temporarySessionSecrets.reset();
+        const client = await getRedisClient();
+        expect(client.config.token === JSON.parse(valid).token).toBe(true);
+        expect(mockRedisConstructor).toHaveBeenCalledTimes(1);
+    });
 
     /** Both startup orders must preserve the per-purpose transport policy on one pair. */
     it.each(['generic', 'temporary'])('isolates deployed clients with %s first', async (first) => {
