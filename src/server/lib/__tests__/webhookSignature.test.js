@@ -1,6 +1,15 @@
 const { EventEmitter } = require('events');
 const { Readable } = require('stream');
 
+/**
+ * Capture middleware diagnostics in memory. A fixed request ID lets the real
+ * response helper run without initializing the application logger.
+ */
+jest.mock('../../../shared/logger.js', () => ({
+  attachRequestLogger: jest.fn().mockReturnValue('webhook-request-id'),
+  logger: { error: jest.fn(), warn: jest.fn() },
+}));
+
 const STRIPE_ENV_VARS = [
   'STRIPE_SECRET_KEY',
   'STRIPE_PRICE_PREMIUM_MONTHLY',
@@ -203,6 +212,75 @@ describe('verifyWebhookSignature', () => {
       code: 'WEBHOOK_VERIFIER_NOT_CONFIGURED',
       statusCode: 503,
     });
+  });
+
+  /**
+   * Sign a synthetic event with the prefix alone. Even a matching signature
+   * must fail configuration validation before the stream or SDK is used.
+   */
+  it('rejects a prefix-only secret before buffering or verifying the event', async () => {
+    setValidTestEnv();
+    process.env.STRIPE_WEBHOOK_SECRET_TEST = 'whsec_';
+    const { getStripeClient, verifyWebhookSignature } = loadModules();
+    const { webhooks } = getStripeClient();
+    const payload = createEventPayload();
+    const signature = webhooks.generateTestHeaderString({ payload, secret: 'whsec_' });
+    const req = createStreamRequest(payload);
+    const readBody = jest.spyOn(require('../readRawBody.js'), 'readRawBody');
+    const constructEvent = jest.spyOn(webhooks, 'constructEvent');
+
+    try {
+      await expect(verifyWebhookSignature(req, { signature })).rejects.toMatchObject({
+        code: 'WEBHOOK_VERIFIER_NOT_CONFIGURED',
+        statusCode: 503,
+      });
+      expect(readBody).not.toHaveBeenCalled();
+      expect(constructEvent).not.toHaveBeenCalled();
+    } finally {
+      readBody.mockRestore();
+      constructEvent.mockRestore();
+    }
+  });
+
+  /**
+   * Exercise the real verifier through POST middleware. Exact response and
+   * log assertions guard against leaking any part of the malformed fixture.
+   */
+  it('returns a sanitized 503 without dispatching when the secret contains whitespace', async () => {
+    setValidTestEnv();
+    process.env.STRIPE_WEBHOOK_SECRET_TEST = 'whsec_private fixture';
+    jest.resetModules();
+    const { withWebhookAuth } = require('../../middleware/withWebhookAuth.js');
+    const { logger } = require('../../../shared/logger.js');
+    const { ERROR_MESSAGES } = require('../../../shared/errors.js');
+    const req = createBufferedRequest(createEventPayload());
+    req.method = 'POST';
+    req.headers['stripe-signature'] = 't=1,v1=invalid';
+    const res = {
+      setHeader: jest.fn(),
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+    };
+    const handler = jest.fn();
+
+    await withWebhookAuth(handler, { allowedMethods: ['POST'] })(req, res);
+
+    expect(res.status.mock.calls).toEqual([[503]]);
+    expect(res.setHeader.mock.calls).toEqual([['x-request-id', 'webhook-request-id']]);
+    expect(res.json.mock.calls).toEqual([[{
+      data: null,
+      error: 'SERVICE_UNAVAILABLE',
+      message: ERROR_MESSAGES.SERVICE_UNAVAILABLE,
+    }]]);
+    expect(logger.error.mock.calls).toEqual([[{
+      method: 'POST',
+      errorName: 'WebhookVerifierNotConfiguredError',
+      errorCode: 'WEBHOOK_VERIFIER_NOT_CONFIGURED',
+      errorMessage: 'Invalid STRIPE_WEBHOOK_SECRET_TEST environment variable',
+    }, 'Webhook signature verifier is not configured']]);
+    expect(logger.warn).not.toHaveBeenCalled();
+    expect(req.webhookEvent).toBeUndefined();
+    expect(handler).not.toHaveBeenCalled();
   });
 
   it('does not require checkout-only app URL or price env vars', async () => {

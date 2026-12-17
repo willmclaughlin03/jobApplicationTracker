@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-17` - `Stripe webhook signing secrets` — Validate the active signing secret before each signature check in both test and live modes. Offline tests cover secret rotation with a cached client, rejection before body buffering and sanitized error responses.
+
 - `2026-12-16` - `Gate 1 development dependencies` — Refreshed lint, test, CSS and logging dependencies within existing ranges. Browserslist uses its own updated browser data so production versions stay unchanged. Restart checks now verify the lockfile from `aa50044e`.
 
 - `2026-12-16` - `Local Gate 1 test setup` — The README now documents `node scripts/prepare-gate1-test-lock.cjs`. The helper verifies or creates the historical lockfile from `8c68fd9e` without overwriting existing files or installing historical dependencies.
