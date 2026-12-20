@@ -9,6 +9,7 @@ jest.mock('../../../lib/billingService.js', () => ({
 }));
 
 const handler = require('../../../../pages/api/billing/status.js').default;
+const { ERROR_MESSAGES } = require('../../../../shared/errors.js');
 
 describe('/api/billing/status handler', () => {
   const mockUser = { id: 'user-billing-status' };
@@ -119,18 +120,30 @@ describe('/api/billing/status handler', () => {
     );
   });
 
-  it('returns 503 when the local billing read fails', async () => {
+  /** Failed reads must return one private error without exception details or a free-tier snapshot. */
+  it('returns a sanitized, non-cacheable 503 when the local billing read fails', async () => {
     mockLoadBillingStatusOrThrow.mockRejectedValue(new Error('billing read failed'));
     const req = createMockReq();
     const res = createMockRes();
 
     await handler(req, res);
 
+    expect(res.status).toHaveBeenCalledTimes(1);
     expect(res.status).toHaveBeenCalledWith(503);
-    expect(res.json).toHaveBeenCalledWith(
-      expect.objectContaining({
-        error: 'SERVICE_UNAVAILABLE',
-      })
-    );
+    expect(res.json).toHaveBeenCalledTimes(1);
+    expect(res.json.mock.calls[0][0]).toStrictEqual({
+      data: null,
+      error: 'SERVICE_UNAVAILABLE',
+      message: ERROR_MESSAGES.SERVICE_UNAVAILABLE,
+    });
+
+    const headers = new Headers();
+    for (const [name, value] of res.setHeader.mock.calls) {
+      headers.set(name, value);
+    }
+    expect(headers.get('Cache-Control')).toBe('private, no-store');
+    expect(headers.get('CDN-Cache-Control')).toBe('no-store');
+    expect(headers.get('Pragma')).toBe('no-cache');
+    expect(headers.get('Vary')).toBe('Cookie');
   });
 });

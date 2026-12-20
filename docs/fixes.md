@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-20` - `Incomplete error response assertions` — The tests could miss unintended retries, overwritten cookie deletions or billing data in a 503 response. They now check request counts, cookie writes, exact error bodies and cache headers. Runtime behavior is unchanged.
+
 - `2026-12-20` - `Protected queries carried into login` — Signed-out billing and admin redirects could copy query parameters, including a Checkout session identifier, into the login URL. Middleware now clears the query on the redirect clone while preserving the original request, cookie writes and cache controls.
 
 - `2026-12-19` - `Obsolete Stripe price variable in cutover checklist` — The checklist directed operators to a variable the application ignores. It now calls for verifying `STRIPE_PRICE_PREMIUM_MONTHLY` against the intended Stripe Price and mode. The plan marks the old names as historical.

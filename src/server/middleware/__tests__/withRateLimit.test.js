@@ -52,6 +52,7 @@ jest.mock('../../../shared/logger.js', () => ({
 }));
 
 const { withRateLimit } = require('../withRateLimit.js');
+const { ERROR_MESSAGES } = require('../../../shared/errors.js');
 const {
     legacySourceIdentifier,
 } = require('../../../testSupport/redisTestKey.js');
@@ -1168,14 +1169,20 @@ describe('withRateLimit middleware', () => {
     // =========================================================================
     describe('requireAuth: true (protected routes)', () => {
         /**
-         * Test: Auth failure returns 401 after IP auth-bucket throttling
-         * Verifies: Protected routes still block unauthenticated requests while metering retries
+         * After permitted metering, deny access once and preserve only cookie
+         * cleanup already requested by authentication for an invalid session.
          */
-        it('should return 401 when auth fails on protected route', async () => {
-            mockGetUserFromRequest.mockResolvedValue({
-                user: null,
-                error: 'User not found',
-                errorCode: 'AUTH_NOT_FOUND',
+        it.each([
+            { errorCode: 'AUTH_NOT_FOUND', cookies: [] },
+            {
+                errorCode: 'AUTH_INVALID',
+                cookies: ['test-a=; Max-Age=0; Path=/', 'test-b=; Max-Age=0; Path=/'],
+            },
+        ])('returns a private 401 without retry for $errorCode', async ({ errorCode, cookies }) => {
+            /** Simulate auth writing any required deletions before reporting denial. */
+            mockGetUserFromRequest.mockImplementationOnce(async (_req, response) => {
+                if (cookies.length) response.setHeader('Set-Cookie', [...cookies]);
+                return { user: null, error: 'Synthetic auth denial', errorCode };
             });
             const req = createMockRequest('GET', {}, { remoteAddress: '10.0.0.1' });
             const res = createMockResponse();
@@ -1183,14 +1190,36 @@ describe('withRateLimit middleware', () => {
 
             await withRateLimit(handler, { allowedMethods: ['GET'] })(req, res);
 
-            expect(res.status).toHaveBeenCalledWith(401);
+            expect(mockCheckRateLimit).toHaveBeenCalledTimes(1);
             expect(mockCheckRateLimit).toHaveBeenCalledWith(
                 legacySourceIdentifier('10.0.0.1'),
                 'free',
                 'auth'
             );
-            expect(res.setHeader).not.toHaveBeenCalledWith('Retry-After', 5);
             expect(handler).not.toHaveBeenCalled();
+            expect(res.status).toHaveBeenCalledTimes(1);
+            expect(res.status).toHaveBeenCalledWith(401);
+            expect(res.json).toHaveBeenCalledTimes(1);
+            expect(res.json.mock.calls[0][0]).toStrictEqual({
+                data: null,
+                error: 'UNAUTHORIZED',
+                message: ERROR_MESSAGES.UNAUTHORIZED,
+            });
+            expect(res.end).not.toHaveBeenCalled();
+
+            const headers = new Map();
+            const cookieWrites = [];
+            for (const [name, value] of res.setHeader.mock.calls) {
+                const header = name.toLowerCase();
+                headers.set(header, value);
+                if (header === 'set-cookie') cookieWrites.push(value);
+            }
+            expect(headers.get('cache-control')).toBe('private, no-store');
+            expect(headers.has('retry-after')).toBe(false);
+            expect(cookieWrites).toStrictEqual(cookies.length ? [cookies] : []);
+            expect(res.removeHeader).not.toHaveBeenCalledWith(
+                expect.stringMatching(/^(set-cookie|cache-control)$/i)
+            );
         });
 
         it('should return 429 when protected-route auth failures exhaust the IP auth bucket', async () => {
