@@ -64,16 +64,20 @@ function createMockNextResponse(kind, destination = null) {
 }
 
 /**
- * Builds a mutable middleware request for one page pathname.
+ * Builds a mutable middleware request with observable cookie writes.
  *
- * Purpose: expose observable request-cookie updates and URL cloning used by
- * protected redirects without including unrelated NextRequest behavior.
+ * Purpose: model NextURL cloning so redirects inherit the full query without
+ * sharing URL mutations with the incoming request.
  *
- * @param {string} pathname - Page pathname under test.
+ * @param {string} path - Page pathname with an optional synthetic query.
  * @param {Array<{name: string, value: string}>} initialCookies - Initial cookies.
  * @returns {object} Minimal NextRequest-compatible object.
  */
-function createMockRequest(pathname, initialCookies = []) {
+function createMockRequest(path, initialCookies = []) {
+  // Prefix the origin so a leading double slash stays part of the path.
+  const nextUrl = new URL(`https://example.test${path}`);
+  /** Copy the current URL, including its search, for independent redirect edits. */
+  nextUrl.clone = jest.fn(() => new URL(nextUrl.href));
   const cookieValues = new Map(initialCookies.map(({ name, value }) => [name, value]));
   const requestCookies = {
     getAll: jest.fn(() => Array.from(cookieValues, ([name, value]) => ({ name, value }))),
@@ -82,14 +86,10 @@ function createMockRequest(pathname, initialCookies = []) {
 
   return {
     method: 'GET',
-    url: `https://example.test${pathname}`,
+    url: nextUrl.href,
     headers: new Headers(),
     cookies: requestCookies,
-    nextUrl: {
-      pathname,
-      search: '',
-      clone: jest.fn(() => ({ pathname })),
-    },
+    nextUrl,
   };
 }
 
@@ -141,10 +141,23 @@ describe('middleware route policy', () => {
     expect(classifyRoutePolicy('/billing-example')).toBe(ROUTE_POLICY.UNMATCHED);
   });
 
+  /** Guard against a pathname-only mock hiding inherited query regressions. */
+  it('clones the full request URL independently', () => {
+    const req = createMockRequest('/billing?tag=one&tag=two');
+    const clone = req.nextUrl.clone();
+
+    expect(clone.href).toBe(req.url);
+    clone.search = '';
+    expect(req.nextUrl.search).toBe('?tag=one&tag=two');
+  });
+
+  /** Public auth URLs must reach their page with callback and failure data intact. */
   it.each([
     '/',
     '/login',
     '/auth/callback',
+    '/auth/callback?code=A01_SYNTHETIC&next=%2Fbilling',
+    '/login?error=sign_in_failed',
     '/403',
     '/404',
     '/429',
@@ -152,11 +165,15 @@ describe('middleware route policy', () => {
     '/502',
     '/503',
     '/504',
-  ])('bypasses Supabase for exact public path %s', async (pathname) => {
-    const req = createMockRequest(pathname);
+  ])('bypasses Supabase for exact public path %s', async (path) => {
+    const req = createMockRequest(path);
     const response = await middleware(req);
 
     expect(response.kind).toBe('next');
+    expect(mockNext).toHaveBeenCalledWith({ request: req });
+    expect(mockRedirect).not.toHaveBeenCalled();
+    expect(req.nextUrl.href).toBe(`https://example.test${path}`);
+    expect(req.url).toBe(req.nextUrl.href);
     expect(mockCreateServerClient).not.toHaveBeenCalled();
     expect(mockGetUser).not.toHaveBeenCalled();
     expect(req.cookies.getAll).not.toHaveBeenCalled();
@@ -194,26 +211,48 @@ describe('middleware route policy', () => {
     }
   );
 
-  it('returns an authenticated protected response with private no-store', async () => {
-    const response = await middleware(createMockRequest('/billing'));
+  /** Authenticated pages need the original query, including the Checkout return. */
+  it.each([
+    '/billing',
+    '/billing/success?session_id=A01_SYNTHETIC',
+    '/admin/users?filter=pending',
+  ])('continues authenticated %s with private no-store', async (path) => {
+    const req = createMockRequest(path);
+    const response = await middleware(req);
 
     expect(response.kind).toBe('next');
     expect(response.headers.get('Cache-Control')).toBe('private, no-store');
     expect(mockNext).toHaveBeenCalledTimes(1);
+    expect(mockNext).toHaveBeenCalledWith({ request: req });
     expect(mockRedirect).not.toHaveBeenCalled();
+    expect(req.nextUrl.href).toBe(`https://example.test${path}`);
+    expect(req.url).toBe(req.nextUrl.href);
   });
 
-  it('redirects a missing protected user with private no-store', async () => {
+  /** A missing user gets only the same-origin login URL, never protected query data. */
+  it.each([
+    '/admin/users',
+    '/billing/success?session_id=A01_SYNTHETIC',
+    '/billing?tag=one&tag=two&note=alpha%26beta%3Dtwo',
+    '/admin/users?filter=pending',
+  ])('redirects signed-out %s to a clean login with private no-store', async (path) => {
     mockGetUser.mockResolvedValue({ data: { user: null } });
-    const req = createMockRequest('/admin/users');
+    const req = createMockRequest(path);
 
     const response = await middleware(req);
 
-    expect(response.kind).toBe('redirect');
-    expect(response.destination.pathname).toBe('/login');
-    expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(mockCreateServerClient).toHaveBeenCalledTimes(1);
+    expect(mockGetUser).toHaveBeenCalledTimes(1);
     expect(mockNext).not.toHaveBeenCalled();
     expect(mockRedirect).toHaveBeenCalledTimes(1);
+    expect(mockRedirect).toHaveBeenCalledWith(response.destination);
+    expect(response.kind).toBe('redirect');
+    expect(response.destination.origin).toBe('https://example.test');
+    expect(response.destination.pathname).toBe('/login');
+    expect(response.destination.search).toBe('');
+    expect(response.headers.get('Cache-Control')).toBe('private, no-store');
+    expect(req.nextUrl.href).toBe(`https://example.test${path}`);
+    expect(req.url).toBe(req.nextUrl.href);
   });
 
   it.each(['construction', 'getUser'])(
@@ -227,7 +266,11 @@ describe('middleware route policy', () => {
         mockGetUser.mockRejectedValue(new Error('Supabase getUser failed'));
       }
 
-      const response = await middleware(createMockRequest('/billing'));
+      const req = createMockRequest('/billing?tag=one');
+      const response = await middleware(req);
+
+      expect(req.nextUrl.search).toBe('?tag=one');
+      expect(mockNext).toHaveBeenCalledWith({ request: req });
 
       expect(response.kind).toBe('next');
       expect(response.headers.get('Cache-Control')).toBe('private, no-store');
@@ -276,9 +319,8 @@ describe('middleware route policy', () => {
     expect(mockNext).toHaveBeenCalledTimes(1);
   });
 
-  it('applies deletion cookies once to the final redirect with enforced attributes', async () => {
-    const originalNodeEnv = process.env.NODE_ENV;
-    process.env.NODE_ENV = 'production';
+  /** Final refresh and deletion writes must follow the selected clean redirect. */
+  it('applies only final cookie descriptors to the login redirect in production', async () => {
     let cookieAdapter;
     mockCreateServerClient.mockImplementation((_url, _key, options) => {
       cookieAdapter = options.cookies;
@@ -286,6 +328,8 @@ describe('middleware route policy', () => {
     });
     mockGetUser.mockImplementation(async () => {
       cookieAdapter.setAll([
+        { name: 'sb-token', value: 'superseded', options: { maxAge: 60 } },
+        { name: 'sb-refresh', value: 'renewed', options: { maxAge: 120 } },
         {
           name: 'sb-token',
           value: '',
@@ -300,20 +344,40 @@ describe('middleware route policy', () => {
       return { data: { user: null } };
     });
 
-    const response = await middleware(createMockRequest('/admin'));
+    const req = createMockRequest('/admin?filter=pending');
+    const originalNodeEnv = process.env.NODE_ENV;
+    let response;
+    try {
+      process.env.NODE_ENV = 'production';
+      response = await middleware(req);
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+    }
 
     expect(response.kind).toBe('redirect');
-    expect(response.cookies.set).toHaveBeenCalledTimes(1);
-    expect(response.cookies.set).toHaveBeenCalledWith('sb-token', '', {
-      maxAge: 0,
+    expect(response.destination.search).toBe('');
+    expect(req.cookies.set).toHaveBeenCalledTimes(3);
+    expect(req.cookies.getAll()).toEqual([
+      { name: 'sb-token', value: '' },
+      { name: 'sb-refresh', value: 'renewed' },
+    ]);
+    expect(response.cookies.set).toHaveBeenCalledTimes(2);
+    const attributes = {
       httpOnly: true,
       secure: true,
       sameSite: 'lax',
       path: '/',
+    };
+    expect(response.cookies.set).toHaveBeenCalledWith('sb-token', '', {
+      ...attributes, maxAge: 0,
+    });
+    expect(response.cookies.set).toHaveBeenCalledWith('sb-refresh', 'renewed', {
+      ...attributes, maxAge: 120,
     });
     expect(response.headers.get('Cache-Control')).toBe('private, no-store');
     expect(mockRedirect).toHaveBeenCalledTimes(1);
-    process.env.NODE_ENV = originalNodeEnv;
+    expect(mockNext).not.toHaveBeenCalled();
   });
 });
 
