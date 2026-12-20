@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-20` - `Authentication and billing error coverage` — Tests now verify protected API 401 responses, client handling of unreadable 401 bodies and cache controls on billing status read failures.
+
 - `2026-12-20` - `Protected login redirects` — Middleware tests now cover query removal for signed-out visitors and query preservation for authenticated billing and admin pages, OAuth callbacks and login errors.
 
 - `2026-12-19` - `Stripe price configuration guidance` — The Stripe rollout plan now explains how `BILLING_PLANS.PREMIUM_MONTHLY` maps to `STRIPE_PRICE_PREMIUM_MONTHLY` for Checkout and the premium entitlement allowlist.

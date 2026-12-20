@@ -140,22 +140,6 @@ describe('apiRequest — GET requests', () => {
     });
 
     /**
-     * Test: 401 response → UNAUTHORIZED error regardless of body
-     */
-    it('returns UNAUTHORIZED on 401', async () => {
-        global.fetch = jest.fn().mockResolvedValue(mockFetchOnce(401, { error: 'UNAUTHORIZED' }, false));
-
-        const { data, error, meta } = await apiRequest('/api/jobs', { method: 'GET' });
-
-        expect(data).toBeNull();
-        expect(error).toBe(ERROR_MESSAGES.UNAUTHORIZED);
-        expect(meta).toEqual({
-            status: 401,
-            retryAfterSeconds: null,
-        });
-    });
-
-    /**
      * Test: fetch throws → FETCH_FAILED returned
      */
     it('returns FETCH_FAILED when fetch throws', async () => {
@@ -256,6 +240,33 @@ describe('apiRequest - SERVICE_UNAVAILABLE retry', () => {
     afterEach(() => {
         jest.restoreAllMocks();
         jest.useRealTimers();
+    });
+
+    /**
+     * A 401 must finish after one fetch even if JSON parsing fails. Keep the
+     * status and any retry metadata without scheduling a retry or returning data.
+     */
+    it.each([
+        { body: 'valid JSON', retryAfterSeconds: null },
+        { body: 'malformed JSON', retryAfterSeconds: 7 },
+    ])('returns UNAUTHORIZED once for a 401 with $body', async ({ body, retryAfterSeconds }) => {
+        const headers = retryAfterSeconds === null ? {} : { 'retry-after': String(retryAfterSeconds) };
+        const response = mockFetchOnce(401, { error: 'UNAUTHORIZED' }, false, headers);
+        if (body === 'malformed JSON') {
+            response.json.mockRejectedValue(new SyntaxError('Invalid JSON'));
+        }
+        global.fetch = jest.fn().mockResolvedValue(response);
+
+        const result = apiRequest('/api/jobs', { method: 'GET' });
+        await flushAsyncWork();
+
+        expect(setTimeoutSpy).not.toHaveBeenCalled();
+        await expect(result).resolves.toStrictEqual({
+            data: null,
+            error: ERROR_MESSAGES.UNAUTHORIZED,
+            meta: { status: 401, retryAfterSeconds },
+        });
+        expect(global.fetch).toHaveBeenCalledTimes(1);
     });
 
     /**
