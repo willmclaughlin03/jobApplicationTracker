@@ -1,5 +1,21 @@
 # Stripe Next-Phase Implementation Plan
 
+## December 19, 2026 — Stripe price configuration clarification
+
+The current application uses `BILLING_PLANS.PREMIUM_MONTHLY` and the
+server-only environment variable `STRIPE_PRICE_PREMIUM_MONTHLY` for
+Checkout price resolution and the premium entitlement allowlist.
+
+Earlier references to `BILLING_PLANS.RESUME_TAILOR_MONTHLY` and
+`STRIPE_PRICE_RESUME_TAILOR_MONTHLY` are historical. Use the current
+names for configuration, testing and cutover verification. The
+historical environment name has no runtime alias.
+
+The authoritative mapping is maintained in
+`src/shared/constants/billing.js` and consumed by
+`src/server/lib/stripeCheckoutConfig.js` and
+`src/server/lib/billingService.js`.
+
 ## Purpose
 
 This document redefines the post-Phase-0 Stripe rollout around one core
@@ -2261,8 +2277,10 @@ been completed yet.
 Before live cutover, verify the following against Stripe itself, not only local
 environment variable shape checks:
 
-- `STRIPE_PRICE_RESUME_TAILOR_MONTHLY` points to the intended Price object in
-  the intended test/live mode.
+- Verify that `STRIPE_PRICE_PREMIUM_MONTHLY` points to the intended
+  Stripe Price in the intended test or live mode. The earlier
+  `STRIPE_PRICE_RESUME_TAILOR_MONTHLY` name is historical and is not
+  consumed by the application.
 - The configured Price has the expected product, currency, amount, recurring
   interval, active state, and livemode.
 - The configured Price has no trial configured unless the canonical entitlement
