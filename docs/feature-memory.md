@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-20` - `Protected login redirects` — Middleware tests now cover query removal for signed-out visitors and query preservation for authenticated billing and admin pages, OAuth callbacks and login errors.
+
 - `2026-12-19` - `Stripe price configuration guidance` — The Stripe rollout plan now explains how `BILLING_PLANS.PREMIUM_MONTHLY` maps to `STRIPE_PRICE_PREMIUM_MONTHLY` for Checkout and the premium entitlement allowlist.
 
 - `2026-12-17` - `Redis token header validation` — The shared validator now checks that Redis tokens fit in a Fetch authorization header. Tests cover concurrent failures and recovery with a maximum-length Latin-1 token. Restart checks pin the updated loader to `7b38a261`.
