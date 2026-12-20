@@ -1,5 +1,5 @@
 const path = require('node:path');
-const { inside, exact, dataRule, middlewareRule } = require('../guard.cjs');
+const { inside, exact, dataRule, middlewareRule, serverFiles } = require('../guard.cjs');
 
 const matcher = '/((?!_next/static|_next/image|favicon.ico|api(?:/|$)|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)';
 const id = 'fixture-build';
@@ -25,6 +25,14 @@ test('route order is irrelevant but duplicates and omissions fail', () => {
   exact(['/a', '/b'], ['/b', '/a']);
   expect(() => exact(['/a', '/a'], ['/a', '/b'])).toThrow();
   expect(() => exact(['/a'], ['/a', '/b'])).toThrow();
+});
+
+/** Keep static HTML checks independent of traces while requiring each bundle and its trace. */
+test('only JavaScript pages and middleware require server traces', () => {
+  expect(serverFiles('pages/404.html')).toEqual(['pages/404.html']);
+  expect(serverFiles('pages/index.js')).toEqual(['pages/index.js', 'pages/index.js.nft.json']);
+  expect(serverFiles('middleware.js')).toEqual(['middleware.js', 'middleware.js.nft.json']);
+  expect(() => serverFiles('pages/index.json')).toThrow();
 });
 
 /** Verify a valid Next data path and reject regexes that only pass the happy path. */

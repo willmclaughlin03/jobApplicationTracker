@@ -15,6 +15,8 @@ Use this file to briefly record fixes when preparing a push to a pull-request br
 
 ## Entries
 
+- `2026-12-20` - `C1 launcher tests and static page checks` — A missing `CREATE_NO_WINDOW` flag interrupted simulated process failures on non-Windows hosts. The tests now mock it alongside `Popen`. The guard also checks static HTML directly and requires traces only for JavaScript bundles, including middleware.
+
 - `2026-12-20` - `Windows qualification safeguards` — A linked worktree could resolve the parent checkout’s Next.js installation. The C1 launcher verifies a private dependency copy and local module resolution before allowing a separately approved build. Windows build execution remains unverified.
 
 - `2026-12-20` - `Incomplete error response assertions` — The tests could miss unintended retries, overwritten cookie deletions or billing data in a 503 response. They now check request counts, cookie writes, exact error bodies and cache headers. Runtime behavior is unchanged.

@@ -127,6 +127,13 @@ async function rules(routes) {
   assert.equal(item.internal, true);
 }
 
+/** List the files required for a server entry. Only JavaScript bundles need a trace. */
+function serverFiles(file) {
+  if (file.endsWith('.html')) return [file];
+  assert(file.endsWith('.js'));
+  return [file, file + '.nft.json'];
+}
+
 /** Compare all inventoried routes with emitted files. Include seven SSR pages outside the checker. */
 async function artifacts() {
   const inventory = metadata(root, 'src/testSupport/authRouteInventory.json');
@@ -165,10 +172,9 @@ async function artifacts() {
   exact(Object.keys(pages), [...all, ...framework]);
   exact(routes.dataRoutes.map((row) => row.page), ssr);
   assert.equal(data.length, 13);
-  for (const file of [...Object.values(pages), 'middleware.js']) {
+  for (const file of [...Object.values(pages), 'middleware.js'].flatMap(serverFiles)) {
     const candidate = path.join(output, 'server', file);
     assert(inside(output, fs.realpathSync.native(candidate)) && fs.statSync(candidate).isFile());
-    assert(fs.statSync(candidate.replace(/\.html$/, '.js') + '.nft.json').isFile());
   }
   excluded.push('/_next/static/test.js', '/_next/image', '/favicon.ico', '/test.png', '/test.svg');
   middlewareRule(functions.functions['/_middleware'], [...documents, ...data], excluded);
@@ -216,4 +222,4 @@ function failed(error) {
 if (require.main === module) main().catch(failed);
 
 // Pure checks are safe to import in the offline Jest suite without touching the application.
-module.exports = { inside, exact, dataRule, middlewareRule };
+module.exports = { inside, exact, dataRule, middlewareRule, serverFiles };

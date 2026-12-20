@@ -14,6 +14,8 @@ Use this file as a quick-running log of implemented changes.
 
 ## Entries
 
+- `2026-12-20` - `C1 offline test coverage` — Launcher tests now run without the Windows-only process flag. Guard tests cover static HTML, JavaScript bundles and middleware traces.
+
 - `2026-12-20` - `Windows build qualification tooling` — Added the Gate 1 A01 C1 launcher and artifact checks for the pinned Windows worktree, with offline tests for process supervision, synthetic markers and route coverage.
 
 - `2026-12-20` - `Authentication and billing error coverage` — Tests now verify protected API 401 responses, client handling of unreadable 401 bodies and cache controls on billing status read failures.

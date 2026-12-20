@@ -75,6 +75,7 @@ class QualificationTests(unittest.TestCase):
         self.enterContext(patch.object(runner, 'kernel', return_value=api))
         self.enterContext(patch.object(runner, 'set_limits'))
         self.enterContext(patch.object(runner, 'active', return_value=0))
+        self.enterContext(patch.object(runner.sp, 'CREATE_NO_WINDOW', 0, create=True))
         launch = self.enterContext(patch.object(runner.sp, 'Popen'))
         relay = launch.return_value
         relay.stdin = Mock()
