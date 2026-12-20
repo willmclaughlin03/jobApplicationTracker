@@ -188,6 +188,7 @@ export async function middleware(req) {
     if (!user) {
       const loginUrl = req.nextUrl.clone();
       loginUrl.pathname = '/login';
+      loginUrl.search = '';
       return finalizeProtectedResponse(NextResponse.redirect(loginUrl), collectedCookies);
     }
 
